@@ -24,6 +24,8 @@ pub struct UnitState {
     pub enabled: bool,
     /// `ExecMainStatus` — the exit code of the last run, when the unit failed.
     pub exit_status: i32,
+    /// `Result` from the `Service` interface, e.g. `"exit-code"` or `"timeout"`.
+    pub result: String,
 }
 
 impl UnitState {
@@ -37,13 +39,84 @@ impl UnitState {
     pub fn headline(&self) -> String {
         match self.active.as_str() {
             "active" => "running".to_string(),
-            "failed" => format!("failed (exit {})", self.exit_status),
+            "failed" => {
+                if !self.result.is_empty()
+                    && self.result != "success"
+                    && self.result != "exit-code"
+                {
+                    format!("failed ({}, exit {})", self.result, self.exit_status)
+                } else {
+                    format!("failed (exit {})", self.exit_status)
+                }
+            }
             "activating" => "starting".to_string(),
             "deactivating" => "stopping".to_string(),
             "inactive" => "stopped".to_string(),
             "" => "unknown".to_string(),
             other => other.to_string(),
         }
+    }
+}
+
+/// Result of a paired-unit action, including whether the UI should warn.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub note: String,
+    pub is_warning: bool,
+}
+
+/// What toggling a unit should actually do, given the pair's current state.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TogglePlan {
+    /// Start supergateway first, then oauth-front.
+    StartAll,
+    /// Start only this unit.
+    Start(String),
+    /// Stop only this unit.
+    Stop(String),
+    /// Stop supergateway while oauth-front is still running.
+    StopSuperLeavingFront,
+}
+
+impl TogglePlan {
+    #[allow(dead_code)] // wired in Wave 2 ui-overhaul
+    pub fn outcome(&self) -> ActionOutcome {
+        match self {
+            TogglePlan::StartAll => ActionOutcome {
+                note: "started supergateway first, then oauth-front".into(),
+                is_warning: false,
+            },
+            TogglePlan::Start(unit) => ActionOutcome {
+                note: format!("started {unit}"),
+                is_warning: false,
+            },
+            TogglePlan::Stop(unit) => ActionOutcome {
+                note: format!("stopped {unit}"),
+                is_warning: false,
+            },
+            TogglePlan::StopSuperLeavingFront => ActionOutcome {
+                note: "supergateway stopped — oauth-front will answer 502".into(),
+                is_warning: true,
+            },
+        }
+    }
+}
+
+/// Decide what toggling `unit` means without touching D-Bus (CONTRACTS
+/// invariant 1). Starting oauth-front without supergateway must start the pair;
+/// stopping supergateway while oauth-front runs warns but proceeds.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub fn plan_toggle(unit: &str, super_running: bool, front_running: bool) -> TogglePlan {
+    match unit {
+        FRONT if front_running => TogglePlan::Stop(FRONT.to_string()),
+        FRONT if !super_running => TogglePlan::StartAll,
+        FRONT => TogglePlan::Start(FRONT.to_string()),
+        SUPER if super_running && front_running => TogglePlan::StopSuperLeavingFront,
+        SUPER if super_running => TogglePlan::Stop(SUPER.to_string()),
+        SUPER => TogglePlan::Start(SUPER.to_string()),
+        other => TogglePlan::Start(other.to_string()),
     }
 }
 
@@ -107,43 +180,63 @@ impl Systemd {
         ManagerProxy::new(&self.conn).await
     }
 
-    /// Read a unit's state in one round trip per property.
+    /// Read a unit's state. `ActiveState`, `SubState` and `UnitFileState` live on
+    /// the `Unit` interface; `ExecMainStatus` and `Result` live on `Service`.
+    /// Each `GetAll` fails independently so one unavailable interface degrades
+    /// gracefully rather than blanking the whole row.
     pub async fn state(&self, name: &str) -> UnitState {
         let path = unit_path(name);
-        let props: HashMap<String, zbus::zvariant::OwnedVariant> = self
-            .conn
-            .call_method(
-                Some("org.freedesktop.systemd1"),
-                path.as_str(),
-                Some("org.freedesktop.DBus.Properties"),
-                "GetAll",
-                &(unit_interface()),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.body().deserialize().ok())
-            .unwrap_or_default();
+        let unit_props = self.get_all(path.as_str(), unit_interface()).await;
+        let service_props = self
+            .get_all(path.as_str(), "org.freedesktop.systemd1.Service")
+            .await;
 
-        let get_str = |k: &str| {
+        let get_str = |props: &HashMap<String, zbus::zvariant::OwnedVariant>, k: &str| {
             props
                 .get(k)
                 .and_then(|v| v.downcast_ref::<&str>().ok().map(str::to_owned))
                 .unwrap_or_default()
         };
-        let exit_status = props
+        let exit_status = service_props
             .get("ExecMainStatus")
             .and_then(|v| v.downcast_ref::<i32>().ok())
+            .or_else(|| {
+                unit_props
+                    .get("ExecMainStatus")
+                    .and_then(|v| v.downcast_ref::<i32>().ok())
+            })
             .unwrap_or(0);
+        let result = get_str(&service_props, "Result");
 
         UnitState {
-            active: get_str("ActiveState"),
-            sub: get_str("SubState"),
+            active: get_str(&unit_props, "ActiveState"),
+            sub: get_str(&unit_props, "SubState"),
             enabled: !matches!(
-                get_str("UnitFileState").as_str(),
+                get_str(&unit_props, "UnitFileState").as_str(),
                 "disabled" | "masked" | ""
             ),
             exit_status,
+            result,
         }
+    }
+
+    async fn get_all(
+        &self,
+        path: &str,
+        interface: &str,
+    ) -> HashMap<String, zbus::zvariant::OwnedVariant> {
+        self.conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                path,
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &(interface),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.body().deserialize().ok())
+            .unwrap_or_default()
     }
 
     /// Subscribe to state changes on the two units. Adds a match rule for
@@ -246,6 +339,50 @@ pub async fn stop_all(sd: &Systemd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Toggle one unit with the paired-unit rules applied (CONTRACTS invariant 1):
+/// starting `oauth-front` without `supergateway` starts both in order, and
+/// stopping `supergateway` while `oauth-front` runs proceeds with a warning.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub async fn toggle_unit_safe(
+    sd: &Systemd,
+    unit: &str,
+) -> anyhow::Result<ActionOutcome> {
+    if unit != SUPER && unit != FRONT {
+        let running = sd.state(unit).await.running();
+        let plan = if running {
+            TogglePlan::Stop(unit.to_string())
+        } else {
+            TogglePlan::Start(unit.to_string())
+        };
+        if running {
+            sd.stop(unit).await?;
+        } else {
+            sd.start(unit).await?;
+        }
+        return Ok(plan.outcome());
+    }
+
+    let super_running = sd.state(SUPER).await.running();
+    let front_running = sd.state(FRONT).await.running();
+    let plan = plan_toggle(unit, super_running, front_running);
+    match &plan {
+        TogglePlan::StartAll => start_all(sd).await?,
+        TogglePlan::Start(name) => sd.start(name).await?,
+        TogglePlan::Stop(name) => sd.stop(name).await?,
+        TogglePlan::StopSuperLeavingFront => sd.stop(SUPER).await?,
+    }
+    Ok(plan.outcome())
+}
+
+/// Restart the gateway first, then the front. CONTRACTS invariant 6: the
+/// gateway must be listening again before `oauth-front` reconnects to it.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub async fn restart_all(sd: &Systemd) -> anyhow::Result<()> {
+    sd.restart(SUPER).await?;
+    sd.restart(FRONT).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,10 +406,36 @@ mod tests {
             sub: "failed".into(),
             enabled: true,
             exit_status: 1,
+            result: "exit-code".into(),
         };
         assert_eq!(s.headline(), "failed (exit 1)");
         assert!(s.failed());
         assert!(!s.running());
+    }
+
+    #[test]
+    fn headline_includes_service_result_when_informative() {
+        let timeout = UnitState {
+            active: "failed".into(),
+            exit_status: 0,
+            result: "timeout".into(),
+            ..Default::default()
+        };
+        assert_eq!(timeout.headline(), "failed (timeout, exit 0)");
+
+        for benign in ["exit-code", "success", ""] {
+            let s = UnitState {
+                active: "failed".into(),
+                exit_status: 3,
+                result: benign.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                s.headline(),
+                "failed (exit 3)",
+                "result {benign:?} should not be repeated"
+            );
+        }
     }
 
     #[test]
@@ -289,6 +452,65 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(s.headline(), want, "state {active:?}");
+        }
+    }
+
+    #[test]
+    fn plan_toggle_handles_all_paired_states() {
+        // oauth-front running -> always stop it, regardless of supergateway.
+        for super_running in [false, true] {
+            assert_eq!(
+                plan_toggle(FRONT, super_running, true),
+                TogglePlan::Stop(FRONT.to_string()),
+                "front running, super={super_running}"
+            );
+        }
+        // oauth-front stopped -> start the pair if supergateway is down, else
+        // start oauth-front alone.
+        assert_eq!(plan_toggle(FRONT, false, false), TogglePlan::StartAll);
+        assert_eq!(
+            plan_toggle(FRONT, true, false),
+            TogglePlan::Start(FRONT.to_string())
+        );
+        // supergateway running -> warn when front is still running, otherwise
+        // stop it cleanly.
+        assert_eq!(
+            plan_toggle(SUPER, true, true),
+            TogglePlan::StopSuperLeavingFront
+        );
+        assert_eq!(
+            plan_toggle(SUPER, true, false),
+            TogglePlan::Stop(SUPER.to_string())
+        );
+        // supergateway stopped -> start it alone (starting front will pair).
+        for front_running in [false, true] {
+            assert_eq!(
+                plan_toggle(SUPER, false, front_running),
+                TogglePlan::Start(SUPER.to_string()),
+                "super stopped, front={front_running}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_outcomes_carry_notes_and_warnings() {
+        let pair = plan_toggle(FRONT, false, false).outcome();
+        assert!(!pair.is_warning);
+        assert_eq!(pair.note, "started supergateway first, then oauth-front");
+
+        let warn = plan_toggle(SUPER, true, true).outcome();
+        assert!(warn.is_warning);
+        assert_eq!(warn.note, "supergateway stopped — oauth-front will answer 502");
+
+        for (unit, super_running, front_running) in [
+            (SUPER, false, false),
+            (FRONT, true, false),
+            (FRONT, true, true),
+            (SUPER, true, false),
+        ] {
+            let outcome = plan_toggle(unit, super_running, front_running).outcome();
+            assert!(!outcome.is_warning, "unexpected warning for {unit}");
+            assert!(!outcome.note.is_empty());
         }
     }
 }

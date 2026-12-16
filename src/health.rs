@@ -66,7 +66,12 @@ pub fn probe(addr: &str, path: &str) -> Health {
     if let Err(e) = stream.take(4096).read_to_end(&mut buf) {
         return Health::Unreachable(e.to_string());
     }
-    let text = String::from_utf8_lossy(&buf);
+    parse_http_status(&String::from_utf8_lossy(&buf))
+}
+
+/// Classify a raw HTTP response by its status line. Pure so it can be tested
+/// without opening a socket.
+pub fn parse_http_status(text: &str) -> Health {
     let Some(status_line) = text.lines().next() else {
         return Health::Bad("empty response".into());
     };
@@ -89,6 +94,34 @@ pub fn front() -> Health {
     probe(FRONT_ADDR, "/healthz")
 }
 
+/// Run the blocking loopback probe off the async runtime's worker thread.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub async fn gateway_async() -> Health {
+    tokio::task::spawn_blocking(gateway)
+        .await
+        .unwrap_or_else(|e| Health::Unreachable(format!("probe task failed: {e}")))
+}
+
+/// Run the blocking loopback probe off the async runtime's worker thread.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub async fn front_async() -> Health {
+    tokio::task::spawn_blocking(front)
+        .await
+        .unwrap_or_else(|e| Health::Unreachable(format!("probe task failed: {e}")))
+}
+
+/// Interpret `tailscale serve status` stdout. Pure so parsing is tested without
+/// spawning a process.
+pub fn parse_tailscale_status(stdout: &str) -> PublicIngress {
+    if stdout.contains("No serve config") || stdout.trim().is_empty() {
+        PublicIngress::NotConfigured
+    } else if stdout.contains("127.0.0.1:8443") {
+        PublicIngress::Served
+    } else {
+        PublicIngress::Other(stdout.lines().next().unwrap_or("").trim().to_string())
+    }
+}
+
 /// Is the public ingress configured? Reads `tailscale serve status` rather than
 /// probing the public URL, so no request leaves this machine.
 pub fn public_ingress() -> PublicIngress {
@@ -96,17 +129,26 @@ pub fn public_ingress() -> PublicIngress {
         .args(["serve", "status"])
         .output();
     match out {
-        Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            if text.contains("No serve config") || text.trim().is_empty() {
-                PublicIngress::NotConfigured
-            } else if text.contains("127.0.0.1:8443") {
-                PublicIngress::Served
-            } else {
-                PublicIngress::Other(text.lines().next().unwrap_or("").trim().to_string())
-            }
-        }
+        Ok(o) => parse_tailscale_status(&String::from_utf8_lossy(&o.stdout)),
         Err(_) => PublicIngress::Unknown("tailscale not installed".into()),
+    }
+}
+
+/// Async ingress check with a hard 2 s timeout; the child is killed if the
+/// timeout drops the future. Never blocks a runtime worker or the UI thread.
+#[allow(dead_code)] // wired in Wave 2 ui-overhaul
+pub async fn public_ingress_async() -> PublicIngress {
+    let fut = async {
+        tokio::process::Command::new("tailscale")
+            .args(["serve", "status"])
+            .kill_on_drop(true)
+            .output()
+            .await
+    };
+    match tokio::time::timeout(Duration::from_secs(2), fut).await {
+        Ok(Ok(o)) => parse_tailscale_status(&String::from_utf8_lossy(&o.stdout)),
+        Ok(Err(_)) => PublicIngress::Unknown("tailscale not installed".into()),
+        Err(_) => PublicIngress::Unknown("tailscale status timed out".into()),
     }
 }
 
@@ -134,13 +176,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_line_parsing_accepts_200_only() {
-        // The parser is exercised through a real probe elsewhere; this pins the
-        // slice it depends on.
-        let line = "HTTP/1.1 200 OK";
-        assert_eq!(line.split_whitespace().nth(1), Some("200"));
-        let line = "HTTP/1.1 503 Service Unavailable";
-        assert_eq!(line.split_whitespace().nth(1), Some("503"));
+    fn parse_http_status_accepts_200_only() {
+        assert_eq!(parse_http_status("HTTP/1.1 200 OK\r\n\r\n"), Health::Ok);
+        assert_eq!(parse_http_status("HTTP/1.0 200 OK"), Health::Ok);
+        assert_eq!(
+            parse_http_status("HTTP/1.1 503 Service Unavailable\r\n\r\n"),
+            Health::Bad("HTTP 503".into())
+        );
+        assert_eq!(
+            parse_http_status(""),
+            Health::Bad("empty response".into())
+        );
+        assert_eq!(
+            parse_http_status("garbage"),
+            Health::Bad("malformed response".into())
+        );
+    }
+
+    #[test]
+    fn parse_tailscale_status_classifies_output() {
+        assert_eq!(
+            parse_tailscale_status(
+                "https://makoto.tail6f7724.ts.net (tailnet only)\n|-- /mcp proxy 127.0.0.1:8443\n"
+            ),
+            PublicIngress::Served
+        );
+        assert_eq!(
+            parse_tailscale_status("No serve config\n"),
+            PublicIngress::NotConfigured
+        );
+        assert_eq!(parse_tailscale_status(""), PublicIngress::NotConfigured);
+        assert_eq!(parse_tailscale_status("  \n\t"), PublicIngress::NotConfigured);
+        assert_eq!(
+            parse_tailscale_status("  unexpected first line  \nsecond line\n"),
+            PublicIngress::Other("unexpected first line".into())
+        );
     }
 
     #[test]
