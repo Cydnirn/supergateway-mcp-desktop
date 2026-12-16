@@ -1,0 +1,19 @@
+# Orca repository hooks. https://orca.dev/docs/model/orca-yaml
+# Runs in each new worktree when Orca creates a workspace.
+scripts:
+  setup: |
+    # rust-toolchain.toml pins nightly-2026-12-14, but mise's cargo shim on
+    # PATH ignores it and selects stable 1.99.0, which cannot build gpui 0.3.0
+    # (see docs/agents/BUILD-NOTES.md). Clear the override and put rustup's
+    # proxies first so cargo honours the pinned toolchain.
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    unset RUSTUP_TOOLCHAIN
+    export PATH="$CARGO_HOME/bin:$PATH"
+
+    if [ ! -x "$CARGO_HOME/bin/cargo" ]; then
+      echo "cargo not found at $CARGO_HOME/bin/cargo; install Rust with rustup." >&2
+      exit 1
+    fi
+
+    cargo --version
+    cargo build --locked
