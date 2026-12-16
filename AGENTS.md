@@ -51,7 +51,8 @@ do not "fix" it by editing dependencies, restore the pin. Evidence in
 - Use `gpui_platform::application()`, not `gpui::Application::new()`.
 - `systemctl is-active` reports `active` for a process that answers nothing —
   probe the port, don't trust the unit state alone.
-- `libxkbcommon-devel` is required to link; the runtime `.so` being present is not enough.
+- `libxkbcommon-devel` and `libxkbcommon-x11-devel` are required to link; the runtime `.so`s being present is not enough.
+- In gpui 0.3.0, `wayland` and `x11` on `gpui` are no-ops; enable `features = ["wayland", "x11"]` on `gpui_platform`, otherwise `gpui_platform_linux` silently builds headless and no window ever appears.
 - `src/ui.rs` is channel-driven: tokio background tasks own the systemd watch and a
   `journalctl --user` child process, and the UI drains channels on a timer with
   `cx.notify()`. Neither spawns D-Bus calls outside `src/systemd.rs` — look there for

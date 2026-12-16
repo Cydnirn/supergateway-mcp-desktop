@@ -7,8 +7,10 @@ license = "MIT"
 
 [dependencies]
 # gpui 0.3.0 needs nightly: gpui-macros uses the unstable `trim_prefix_suffix`.
-gpui = { version = "0.3.0", default-features = false, features = ["wayland", "x11", "font-kit"] }
-gpui_platform = "0.3.0"
+# Windowing backends (`wayland`, `x11`) live on `gpui_platform` in 0.3.0; putting
+# them only on `gpui` leaves `gpui_platform_linux` in headless mode.
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync"] }
 anyhow = "1.0.105"

@@ -41,6 +41,12 @@ Nightly dates are not continuous: `nightly-2026-12-15` does not exist yet, and
 ## gpui 0.3.0 API notes
 
 - Enter through `gpui_platform::application()`, not `gpui::Application::new()`.
+- **Windowing features live on `gpui_platform`, not `gpui`:** in 0.3.0 `gpui`'s
+  `wayland`/`x11` features are no-ops, and `gpui_platform` disables
+  `gpui_platform_linux`'s defaults. Putting `features = ["wayland", "x11"]` on
+  `gpui_platform` is required; without it the binary compiles and runs in headless
+  mode (~12 MB RSS) and never opens a window. Linking requires both
+  `libxkbcommon-devel` and `libxkbcommon-x11-devel`.
 - `cx.open_window(...)` returns a `Task`; call `.detach()` or the window dies.
 - The window builder closure is `'static`, so it must own any runtime handle it
   captures — a borrow fails with E0373.
@@ -72,7 +78,7 @@ Nightly dates are not continuous: `nightly-2026-12-15` does not exist yet, and
 | `cargo clippy --all-targets` (pinned, PATH-prefixed) | no warnings |
 | `cargo test` | 23 passed |
 | `CONTRACTS.md` grep checks | all 7 invariants hold (`org.freedesktop.systemd1` only in `src/systemd.rs`) |
-| Window opens on Wayland | process alive, ~11.8 MB RSS, zero stderr, clean exit with no orphan children |
+| Window opens on Wayland | real Wayland + WGPU window (~156 MB RSS, zero stderr, clean exit with no orphan children) |
 | Journal streams | two per-unit `journalctl --user -u <unit> -f -n 120 -o cat --no-pager` children attached (`kill_on_drop(true)`) |
 | Unit state read | D-Bus `Unit` + `Service` interfaces: `active/running/enabled`, `Result=success`, `ExecMainStatus=0` |
 | Health endpoints | `:8080/healthz` -> 200 `ok`, `:8443/healthz` -> 200 `{"ok":true}`, `tailscale serve status` -> `No serve config` |

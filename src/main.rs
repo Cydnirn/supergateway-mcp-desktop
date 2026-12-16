@@ -12,7 +12,9 @@ mod systemd;
 mod theme;
 mod ui;
 
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use gpui_platform::application;
 
 fn main() {
@@ -32,13 +34,24 @@ fn main() {
     let build_handle = handle.clone();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(880.0), px(720.0)), cx);
-        cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("MCP Gateway".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("supergateway-mcp-desktop".into()),
                 ..Default::default()
             },
             move |_, cx| cx.new(|cx| ui::Panel::new(cx, build_handle.clone())),
-        )
+        );
+        cx.spawn(async move |cx| {
+            if let Err(err) = open.await {
+                eprintln!("supergateway-mcp-desktop: failed to open window: {err:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
         .detach();
         cx.activate(true);
     });
