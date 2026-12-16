@@ -484,6 +484,7 @@ impl Panel {
         if let Some(notice) = &self.verb_notice
             && should_clear_notice(
                 notice,
+                self.dbus_error.as_deref(),
                 &self.supergateway.state,
                 &self.oauth_front.state,
                 &self.supergateway.health,
@@ -1188,17 +1189,25 @@ fn verb_notice(verb: Verb, outcome: Result<ActionOutcome, String>) -> VerbNotice
 
 fn should_clear_notice(
     notice: &VerbNotice,
+    dbus_error: Option<&str>,
     super_state: &UnitState,
     front_state: &UnitState,
     super_health: &Health,
     front_health: &Health,
 ) -> bool {
-    notice.kind == NoticeKind::Warning
-        && notice.message == WARN_SUPER_DOWN
-        && super_state.running()
-        && front_state.running()
-        && super_health.is_ok()
-        && front_health.is_ok()
+    match notice.kind {
+        NoticeKind::Info => {
+            dbus_error.is_some() || super_state.failed() || front_state.failed()
+        }
+        NoticeKind::Warning => {
+            notice.message == WARN_SUPER_DOWN
+                && super_state.running()
+                && front_state.running()
+                && super_health.is_ok()
+                && front_health.is_ok()
+        }
+        NoticeKind::Error => false,
+    }
 }
 
 /// Pick what the status line should say: a preserved verb outcome wins, then a
@@ -1214,6 +1223,7 @@ fn resolve_status(
     if let Some(notice) = verb_notice
         && !should_clear_notice(
             notice,
+            dbus_error,
             super_state,
             front_state,
             super_health,
@@ -1439,6 +1449,7 @@ mod tests {
         assert_eq!(status, VerbNotice::info("both units up"));
         assert!(should_clear_notice(
             &notice,
+            None,
             &running_state(),
             &running_state(),
             &Health::Ok,
@@ -1447,11 +1458,37 @@ mod tests {
         // Degraded health keeps the warning visible.
         assert!(!should_clear_notice(
             &notice,
+            None,
             &running_state(),
             &running_state(),
             &Health::Down,
             &Health::Ok,
         ));
+    }
+
+    #[test]
+    fn info_notice_does_not_mask_unit_failure_or_dbus_error() {
+        let info = VerbNotice::info("started supergateway first, then oauth-front");
+        let failed = resolve_status(
+            Some(&info),
+            None,
+            &failed_state(),
+            &running_state(),
+            &Health::Down,
+            &Health::Ok,
+        );
+        assert_eq!(failed, VerbNotice::info("a unit failed — see the log below"));
+
+        let bus_err = resolve_status(
+            Some(&info),
+            Some("bus gone"),
+            &running_state(),
+            &running_state(),
+            &Health::Ok,
+            &Health::Ok,
+        );
+        assert_eq!(bus_err.kind, NoticeKind::Error);
+        assert!(bus_err.message.contains("systemd unavailable"));
     }
 
     #[test]

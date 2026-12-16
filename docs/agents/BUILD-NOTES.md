@@ -70,12 +70,14 @@ Nightly dates are not continuous: `nightly-2026-12-15` does not exist yet, and
 | --- | --- |
 | `cargo build` (pinned) | clean |
 | `cargo clippy --all-targets` (pinned, PATH-prefixed) | no warnings |
-| `cargo test` | 11 passed |
-| Window opens on Wayland | process alive, 12 MB RSS |
-| Journal stream | `journalctl --user -u supergateway -u oauth-front -f -n 120` child attached |
-| Unit state read | D-Bus returns `active/running/enabled` for both |
-| Live update signal | `PropertiesChanged` observed on `oauth_2dfront_2eservice` for `ActiveState`/`SubState` |
-| Survives a unit restart | window stayed up while `oauth-front` was restarted |
+| `cargo test` | 23 passed |
+| `CONTRACTS.md` grep checks | all 7 invariants hold (`org.freedesktop.systemd1` only in `src/systemd.rs`) |
+| Window opens on Wayland | process alive, ~11.8 MB RSS, zero stderr, clean exit with no orphan children |
+| Journal streams | two per-unit `journalctl --user -u <unit> -f -n 120 -o cat --no-pager` children attached (`kill_on_drop(true)`) |
+| Unit state read | D-Bus `Unit` + `Service` interfaces: `active/running/enabled`, `Result=success`, `ExecMainStatus=0` |
+| Health endpoints | `:8080/healthz` -> 200 `ok`, `:8443/healthz` -> 200 `{"ok":true}`, `tailscale serve status` -> `No serve config` |
+| Live update signal | `PropertiesChanged` observed on `oauth_2dfront_2eservice` for `ActiveState`/`SubState` (2026-12-14) |
+| Survives a unit restart | window stayed up while `oauth-front` was restarted (2026-12-14) |
 
 **Not verified:** the rendered pixels. This session has no screen-capture path
 (X authorisation is denied to the agent, and the portal call needs a desktop
