@@ -59,7 +59,6 @@ impl UnitState {
 }
 
 /// Result of a paired-unit action, including whether the UI should warn.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionOutcome {
     pub note: String,
@@ -67,7 +66,6 @@ pub struct ActionOutcome {
 }
 
 /// What toggling a unit should actually do, given the pair's current state.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TogglePlan {
     /// Start supergateway first, then oauth-front.
@@ -81,7 +79,6 @@ pub enum TogglePlan {
 }
 
 impl TogglePlan {
-    #[allow(dead_code)] // wired in Wave 2 ui-overhaul
     pub fn outcome(&self) -> ActionOutcome {
         match self {
             TogglePlan::StartAll => ActionOutcome {
@@ -107,7 +104,6 @@ impl TogglePlan {
 /// Decide what toggling `unit` means without touching D-Bus (CONTRACTS
 /// invariant 1). Starting oauth-front without supergateway must start the pair;
 /// stopping supergateway while oauth-front runs warns but proceeds.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub fn plan_toggle(unit: &str, super_running: bool, front_running: bool) -> TogglePlan {
     match unit {
         FRONT if front_running => TogglePlan::Stop(FRONT.to_string()),
@@ -342,7 +338,6 @@ pub async fn stop_all(sd: &Systemd) -> anyhow::Result<()> {
 /// Toggle one unit with the paired-unit rules applied (CONTRACTS invariant 1):
 /// starting `oauth-front` without `supergateway` starts both in order, and
 /// stopping `supergateway` while `oauth-front` runs proceeds with a warning.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub async fn toggle_unit_safe(
     sd: &Systemd,
     unit: &str,
@@ -376,7 +371,6 @@ pub async fn toggle_unit_safe(
 
 /// Restart the gateway first, then the front. CONTRACTS invariant 6: the
 /// gateway must be listening again before `oauth-front` reconnects to it.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub async fn restart_all(sd: &Systemd) -> anyhow::Result<()> {
     sd.restart(SUPER).await?;
     sd.restart(FRONT).await?;

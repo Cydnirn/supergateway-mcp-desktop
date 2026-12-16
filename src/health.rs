@@ -95,7 +95,6 @@ pub fn front() -> Health {
 }
 
 /// Run the blocking loopback probe off the async runtime's worker thread.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub async fn gateway_async() -> Health {
     tokio::task::spawn_blocking(gateway)
         .await
@@ -103,7 +102,6 @@ pub async fn gateway_async() -> Health {
 }
 
 /// Run the blocking loopback probe off the async runtime's worker thread.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub async fn front_async() -> Health {
     tokio::task::spawn_blocking(front)
         .await
@@ -122,21 +120,8 @@ pub fn parse_tailscale_status(stdout: &str) -> PublicIngress {
     }
 }
 
-/// Is the public ingress configured? Reads `tailscale serve status` rather than
-/// probing the public URL, so no request leaves this machine.
-pub fn public_ingress() -> PublicIngress {
-    let out = std::process::Command::new("tailscale")
-        .args(["serve", "status"])
-        .output();
-    match out {
-        Ok(o) => parse_tailscale_status(&String::from_utf8_lossy(&o.stdout)),
-        Err(_) => PublicIngress::Unknown("tailscale not installed".into()),
-    }
-}
-
 /// Async ingress check with a hard 2 s timeout; the child is killed if the
 /// timeout drops the future. Never blocks a runtime worker or the UI thread.
-#[allow(dead_code)] // wired in Wave 2 ui-overhaul
 pub async fn public_ingress_async() -> PublicIngress {
     let fut = async {
         tokio::process::Command::new("tailscale")
