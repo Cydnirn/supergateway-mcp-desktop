@@ -62,7 +62,6 @@ impl Mode {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // `accent` styles focus rings once keyboard nav lands
 pub struct Palette {
     pub bg: Rgba,
     pub surface: Rgba,

@@ -5,16 +5,22 @@ Control panel for this machine's MCP gateway: Rust + gpui, drives two systemd
 
 ## Build and run
 
+mise exports `RUSTUP_TOOLCHAIN=1.99.0`, which outranks `rust-toolchain.toml`, so
+plain `cargo` runs stable and dies in `gpui-macros`. Select the pinned nightly
+explicitly and put its `bin` first on `PATH` (clippy resolves `clippy-driver`
+through `PATH`):
+
 ```bash
-cargo build                       # rust-toolchain.toml pins nightly; do not use stable
-cargo run                         # opens the window
-cargo clippy --all-targets        # gate
-cargo test                        # gate
+TB=~/.rustup/toolchains/nightly-2026-12-14-x86_64-unknown-linux-gnu/bin
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" build
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" run
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" clippy --all-targets
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" test
 ```
 
-`cargo` picks up the pinned nightly automatically via `rust-toolchain.toml`. If a
-build fails inside `gpui-macros` on a stable-only API, the pin was bypassed — do
-not "fix" it by editing dependencies, restore the pin.
+If a build fails inside `gpui-macros` on a stable-only API, the pin was bypassed —
+do not "fix" it by editing dependencies, restore the pin. Evidence in
+`docs/agents/BUILD-NOTES.md`.
 
 ## Ownership
 
@@ -46,6 +52,10 @@ not "fix" it by editing dependencies, restore the pin.
 - `systemctl is-active` reports `active` for a process that answers nothing —
   probe the port, don't trust the unit state alone.
 - `libxkbcommon-devel` is required to link; the runtime `.so` being present is not enough.
+- `src/ui.rs` is channel-driven: tokio background tasks own the systemd watch and a
+  `journalctl --user` child process, and the UI drains channels on a timer with
+  `cx.notify()`. Neither spawns D-Bus calls outside `src/systemd.rs` — look there for
+  bus traffic, in `src/ui.rs` for the process model.
 
 ## Plans
 
