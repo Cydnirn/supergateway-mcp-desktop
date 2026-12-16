@@ -1,0 +1,30 @@
+[Unit]
+Description=OAuth 2.1 front door for the MCP gateway
+Documentation=https://github.com/supercorp-ai/supergateway
+After=supergateway.service
+Wants=supergateway.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/cydnirn/mcp-gateway
+Environment=HOME=/home/cydnirn
+ExecStart=/bin/bash -lc 'exec /home/cydnirn/.local/share/mise/installs/node/24/bin/node /home/cydnirn/mcp-gateway/server/oauth-front.mjs'
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+# This process holds the PIN check and the token store.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/cydnirn/mcp-gateway/oauth
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,31 @@
+[Unit]
+Description=Supergateway MCP gateway (this machine's tools over Streamable HTTP)
+Documentation=https://github.com/supercorp-ai/supergateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/cydnirn/mcp-gateway
+# The API key protects the loopback port; only oauth-front can reach it.
+Environment=HOME=/home/cydnirn
+ExecStart=/bin/bash -lc 'exec /home/cydnirn/.local/share/mise/installs/node/24/bin/supergateway --config /home/cydnirn/mcp-gateway/config/supergateway.jsonc'
+EnvironmentFile=/home/cydnirn/mcp-gateway/secrets/env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Child MCP servers (desktop-commander, chrome-devtools-mcp) are spawned by the
+# gateway, so they inherit this sandbox. Home is writable by design: the point of
+# the shell toolset is acting as the user.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=default.target

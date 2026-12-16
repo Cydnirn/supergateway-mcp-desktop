@@ -1,0 +1,21 @@
+[package]
+name = "supergateway-mcp-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop control panel for this machine's MCP gateway (Supergateway + OAuth front)"
+license = "MIT"
+
+[dependencies]
+# gpui 0.3.0 needs nightly: gpui-macros uses the unstable `trim_prefix_suffix`.
+gpui = { version = "0.3.0", default-features = false, features = ["wayland", "x11", "font-kit"] }
+gpui_platform = "0.3.0"
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync"] }
+anyhow = "1.0.105"
+futures-util = "0.3.34"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

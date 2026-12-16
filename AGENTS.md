@@ -1,0 +1,52 @@
+# AGENTS.md
+
+Control panel for this machine's MCP gateway: Rust + gpui, drives two systemd
+**user** units. Read `CONTEXT.md` for what and why.
+
+## Build and run
+
+```bash
+cargo build                       # rust-toolchain.toml pins nightly; do not use stable
+cargo run                         # opens the window
+cargo clippy --all-targets        # gate
+cargo test                        # gate
+```
+
+`cargo` picks up the pinned nightly automatically via `rust-toolchain.toml`. If a
+build fails inside `gpui-macros` on a stable-only API, the pin was bypassed — do
+not "fix" it by editing dependencies, restore the pin.
+
+## Ownership
+
+| Path | Owns |
+| --- | --- |
+| `src/units/` | The **canonical** `.service` files. Edits here, then copy to `~/.config/systemd/user/` |
+| `~/mcp-gateway` | NOT ours. Read-only. Config, OAuth front, keys, PIN |
+| `src/systemd.rs` | All D-Bus traffic. Nothing else talks to systemd |
+| `src/health.rs` | All network probes. No other module opens a socket |
+
+## Invariants a reviewer rejects a diff for
+
+1. **No unit is started without the other being considered.** `oauth-front`
+   without `supergateway` answers 502; `supergateway` without `oauth-front` is
+   unreachable but harmless. Start order and this asymmetry are deliberate.
+2. **Secrets are never logged, never in a panic message, never in a Debug derive.**
+   The PIN lives in a type whose `Debug` is redacted.
+3. **The PIN is only read on explicit user action**, never at startup, never for
+   health, never polled.
+4. **Health probes have a timeout.** A hung port must not hang the UI thread.
+5. **systemd calls are `--user` scope.** Reaching for the system bus is a bug.
+6. **Nothing under `~/mcp-gateway` is written.** Open files read-only.
+
+## Gotchas paid for already
+
+- gpui 0.3.0 needs **nightly**; stable fails in `gpui-macros` (`trim_prefix_suffix`).
+- `cx.open_window(...)` returns a `Task`; call `.detach()` or the window closes.
+- Use `gpui_platform::application()`, not `gpui::Application::new()`.
+- `systemctl is-active` reports `active` for a process that answers nothing —
+  probe the port, don't trust the unit state alone.
+- `libxkbcommon-devel` is required to link; the runtime `.so` being present is not enough.
+
+## Plans
+
+`docs/plans/` is canonical. Do not create a second plan directory.
