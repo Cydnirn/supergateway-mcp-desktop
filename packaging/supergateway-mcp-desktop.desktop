@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MCP Gateway
+GenericName=MCP Gateway Control Panel
+Comment=Desktop control panel for the local MCP gateway (supergateway + oauth-front)
+Exec=supergateway-mcp-desktop
+Icon=supergateway-mcp-desktop
+Terminal=false
+Categories=System;
+StartupNotify=true
+StartupWMClass=supergateway-mcp-desktop
