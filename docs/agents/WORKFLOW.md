@@ -26,6 +26,13 @@ style.
 | Test | `cargo test` | unit tests (health parsing, unit-name encoding) pass |
 | Manual | `cargo run` | the window opens and reflects real unit state |
 
+CI runs the Build, Lint and Test gates in `.github/workflows/ci.yml` on every
+pull request and push to `main`, in a Fedora 44 container, with `--locked`
+checks and `cargo clippy --locked --all-targets -- -D warnings` (warnings fail
+CI). `.github/workflows/release.yml` re-runs the same gates on a pushed `vX.Y.Z`
+tag (tag must equal `Cargo.toml` version and be reachable from `main`) before
+packaging the tarball and Fedora RPM. The Manual gate stays local.
+
 ## Escalation
 
 - A dependency that needs stable → stop, the toolchain pin is a decision, not a bug.

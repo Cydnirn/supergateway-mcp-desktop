@@ -28,6 +28,29 @@ This application is a **controller**, not the gateway itself:
 
 ## Installation
 
+### Install from a release (prebuilt)
+
+Each pushed `vX.Y.Z` tag publishes a GitHub Release with:
+
+- `supergateway-mcp-desktop-<version>-x86_64-linux-gnu.tar.gz` — release binary, `units/*.service`, desktop entry & icon, `README.md`, `LICENSE`
+- `supergateway-mcp-desktop-<version>-<release>.x86_64.rpm` — installs `/usr/bin/supergateway-mcp-desktop`, desktop entry, and icon (the units are machine-specific and ship in the tarball)
+- `SHA256SUMS` — checksums for both packages
+
+Verify and install from the downloaded release assets:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+
+tar -xzf supergateway-mcp-desktop-<version>-x86_64-linux-gnu.tar.gz
+install -Dm755 supergateway-mcp-desktop-<version>-x86_64-linux-gnu/supergateway-mcp-desktop ~/.local/bin/supergateway-mcp-desktop
+install -Dm644 supergateway-mcp-desktop-<version>-x86_64-linux-gnu/supergateway-mcp-desktop.desktop ~/.local/share/applications/supergateway-mcp-desktop.desktop
+install -Dm644 supergateway-mcp-desktop-<version>-x86_64-linux-gnu/supergateway-mcp-desktop.png ~/.local/share/icons/hicolor/512x512/apps/supergateway-mcp-desktop.png
+# or, with the RPM:
+sudo dnf install ./supergateway-mcp-desktop-<version>-*.x86_64.rpm
+```
+
+The tarball also contains `units/supergateway.service` and `units/oauth-front.service` for step 2 below. Building from source is only needed for development.
+
 ### Prerequisites
 
 - **OS:** Linux with Wayland or X11 (the included `install.sh` targets Fedora via `dnf`).
@@ -95,8 +118,24 @@ env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" clippy --all-targets
 | `src/secrets.rs` | On-demand, read-only PIN loading with redacted `Debug` |
 | `src/units/` | Canonical `supergateway.service` and `oauth-front.service` files |
 | `install.sh` | Fedora dependency and Rust nightly installer |
+| `.github/workflows/ci.yml` | PR/main CI in a Fedora 44 container: build, clippy `-D warnings`, tests |
+| `.github/workflows/release.yml` | `v*` tag release: gates, tarball + Fedora RPM + `SHA256SUMS` to GitHub Release |
+| `packaging/supergateway-mcp-desktop.spec` | RPM spec for the prebuilt binary, desktop entry, and icon |
+| `packaging/supergateway-mcp-desktop.desktop` | XDG desktop entry (`app_id`: `supergateway-mcp-desktop`) |
+| `packaging/supergateway-mcp-desktop.png` | 512×512 application icon |
+| `LICENSE` | MIT license |
 | `CONTEXT.md` | Design context, system boundaries, and architectural decisions |
 | `docs/agents/BUILD-NOTES.md` | Measured toolchain, `gpui 0.3.0`, and `zbus 6` notes |
+
+## CI and Releases
+
+- **CI** (`.github/workflows/ci.yml`) runs on pull requests and pushes to `main` inside a Fedora 44 container: installs the build dependencies, the pinned nightly toolchain, then runs `cargo build --locked`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
+- **Release** (`.github/workflows/release.yml`) runs on pushed `v*` tags. It fails if the tag version differs from `version` in `Cargo.toml` or if the tagged commit is not reachable from `main`, re-runs the CI gates, builds the release binary, packages the tarball and Fedora RPM, and attaches them with `SHA256SUMS` to the GitHub Release.
+
+Cutting a release:
+
+1. Bump `version` in `Cargo.toml` and commit on `main`.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 
 ## License
 

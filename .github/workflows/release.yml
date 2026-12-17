@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: fedora:44
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install system dependencies
+        run: |
+          dnf install -y \
+            gcc gcc-c++ pkgconf-pkg-config \
+            libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel \
+            fontconfig-devel freetype-devel \
+            wayland-devel vulkan-loader-devel \
+            libwayland-client vulkan-loader mesa-vulkan-drivers \
+            libglvnd-egl libglvnd-gles fontconfig freetype \
+            systemd systemd-devel glib2 glib2-devel gsettings-desktop-schemas xdg-utils \
+            git curl ca-certificates rpm-build gh
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check tag, version and main ancestry
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          cargo_version="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)"
+
+          if [[ "$version" != "$cargo_version" ]]; then
+            echo "Tag ${tag} does not match Cargo.toml version ${cargo_version}" >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tagged commit ${GITHUB_SHA} is not reachable from main" >&2
+            exit 1
+          fi
+
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          "$HOME/.cargo/bin/rustup" toolchain install "$channel" --profile minimal --component clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Build (debug)
+        run: cargo build --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball and RPM
+        run: |
+          set -euo pipefail
+          pkg="supergateway-mcp-desktop-${VERSION}-x86_64-linux-gnu"
+          stage="dist/${pkg}"
+
+          install -d "$stage/units"
+          install -m 0755 target/release/supergateway-mcp-desktop "$stage/"
+          install -m 0644 src/units/supergateway.service src/units/oauth-front.service "$stage/units/"
+          install -m 0644 packaging/supergateway-mcp-desktop.desktop packaging/supergateway-mcp-desktop.png "$stage/"
+          install -m 0644 Readme.md LICENSE "$stage/"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+
+          mkdir -p rpmbuild/SOURCES rpmbuild/BUILD rpmbuild/RPMS rpmbuild/SPECS rpmbuild/SRPMS
+          install -m 0755 target/release/supergateway-mcp-desktop rpmbuild/SOURCES/supergateway-mcp-desktop
+          install -m 0644 LICENSE rpmbuild/SOURCES/LICENSE
+          install -m 0644 packaging/supergateway-mcp-desktop.desktop rpmbuild/SOURCES/supergateway-mcp-desktop.desktop
+          install -m 0644 packaging/supergateway-mcp-desktop.png rpmbuild/SOURCES/supergateway-mcp-desktop.png
+          rpmbuild -bb \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "tagversion ${VERSION}" \
+            packaging/supergateway-mcp-desktop.spec
+
+          mapfile -t rpms < <(find rpmbuild/RPMS -name '*.rpm' -type f)
+          if [[ ${#rpms[@]} -ne 1 ]]; then
+            echo "Expected exactly 1 RPM, found ${#rpms[@]}" >&2
+            exit 1
+          fi
+          cp "${rpms[0]}" dist/
+
+          (cd dist && sha256sum *.tar.gz *.rpm > SHA256SUMS)
+          ls -l dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.tar.gz dist/*.rpm dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "supergateway-mcp-desktop ${VERSION}" \
+            --generate-notes
