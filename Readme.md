@@ -1,0 +1,103 @@
+# supergateway-mcp-desktop
+
+A Linux desktop control panel for managing this machine's local MCP gateway (`supergateway` + `oauth-front`), which exposes local tools to Gemini on the web. Built with Rust and [gpui](https://www.gpui.rs/) (`0.3.0`).
+
+## Overview
+
+Debugging why a remote MCP client cannot connect usually means checking a systemd unit state, a local port, a `/healthz` endpoint, and journal logs across two separate processes. `supergateway-mcp-desktop` brings those together into a single window without opening a terminal.
+
+It manages two **systemd user units** (`--user` scope):
+
+- **`supergateway.service`** — The Supergateway MCP server listening on `127.0.0.1:8080` (`/healthz`).
+- **`oauth-front.service`** — The OAuth 2.1 front door listening on `127.0.0.1:8443` (`/healthz`), handling OAuth and PIN verification in front of Supergateway.
+
+### Features
+
+- **Real-time systemd status** via D-Bus `PropertiesChanged` signals (`zbus` 6) instead of polling, including unit failure reasons.
+- **Paired unit control** to start, stop, and enable the user units while respecting their dependency order.
+- **Live health probing** of `:8080/healthz`, `:8443/healthz`, and `tailscale serve status` (since `systemctl is-active` alone does not guarantee a process is answering requests).
+- **Live log streaming** from `journalctl --user` for both units.
+- **Protected PIN display** that reads the gateway PIN from `~/mcp-gateway` only on explicit user click and auto-hides after 30 seconds.
+
+### System Boundary
+
+This application is a **controller**, not the gateway itself:
+
+- **Owned by this repo:** The desktop UI, systemd D-Bus control (`src/systemd.rs`), health probes (`src/health.rs`), and the canonical unit definitions in `src/units/`.
+- **Not owned (read-only / out of scope):** `~/mcp-gateway` (Supergateway config, OAuth front, keys, and PIN), `tailscale serve` / funnel configuration, and the Node.js gateway processes themselves.
+
+## Installation
+
+### Prerequisites
+
+- **OS:** Linux with Wayland or X11 (the included `install.sh` targets Fedora via `dnf`).
+- **Rust toolchain:** Nightly `nightly-2026-12-14` with `rustfmt` and `clippy` (pinned in `rust-toolchain.toml`). `gpui 0.3.0` requires nightly because `gpui-macros` uses the unstable `trim_prefix_suffix` feature.
+- **System libraries (Fedora):** `gcc`, `gcc-c++`, `pkgconf-pkg-config`, `libxkbcommon-devel`, `libxkbcommon-x11-devel`, `libxcb-devel`, `fontconfig-devel`, `freetype-devel`, `libwayland-client`, `vulkan-loader`, `mesa-vulkan-drivers`, `libglvnd-egl`, `libglvnd-gles`, `fontconfig`, `freetype`, `systemd`, `glib2`, `gsettings-desktop-schemas`, `xdg-utils`.
+
+### 1. Install dependencies and toolchain (Fedora)
+
+Run the setup script as your normal user (`sudo` is invoked only for `dnf`):
+
+```bash
+./install.sh
+```
+
+This installs the required Fedora packages, installs `rustup` if missing, and installs the `nightly-2026-12-14` toolchain.
+
+### 2. Install the systemd user units
+
+Copy the canonical unit files from `src/units/` into your user systemd directory and reload the user daemon:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp src/units/supergateway.service src/units/oauth-front.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+```
+
+> **Note:** The unit files in `src/units/` expect your gateway installation at `~/mcp-gateway` and Node 24 installed via `mise` at `~/.local/share/mise/installs/node/24/bin/`.
+
+### 3. Build and run
+
+If `RUSTUP_TOOLCHAIN` is not overridden in your shell, you can build and run with Cargo directly:
+
+```bash
+cargo build --locked
+cargo run
+```
+
+If your environment sets `RUSTUP_TOOLCHAIN` (for example via `mise`), it overrides `rust-toolchain.toml` and causes `gpui-macros` to fail on stable Rust. Select the pinned nightly toolchain explicitly instead:
+
+```bash
+TB=~/.rustup/toolchains/nightly-2026-12-14-x86_64-unknown-linux-gnu/bin
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" build --locked
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" run
+```
+
+## Development
+
+Run tests and Clippy using the pinned nightly toolchain:
+
+```bash
+TB=~/.rustup/toolchains/nightly-2026-12-14-x86_64-unknown-linux-gnu/bin
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" test
+env -u RUSTUP_TOOLCHAIN PATH="$TB:$PATH" "$TB/cargo" clippy --all-targets
+```
+
+### Project Structure
+
+| Path | Purpose |
+| --- | --- |
+| `src/main.rs` | Application entry point, Tokio runtime setup, and `gpui_platform` window initialization |
+| `src/ui.rs` | Channel-driven `gpui` panel and unit/log views |
+| `src/theme.rs`, `src/titlebar.rs`, `src/scrollbar.rs` | UI styling, custom titlebar, and scrollbar |
+| `src/systemd.rs` | All systemd `--user` D-Bus calls and `PropertiesChanged` stream (`zbus`) |
+| `src/health.rs` | HTTP `/healthz` probes (`:8080`, `:8443`) and `tailscale serve status` check |
+| `src/secrets.rs` | On-demand, read-only PIN loading with redacted `Debug` |
+| `src/units/` | Canonical `supergateway.service` and `oauth-front.service` files |
+| `install.sh` | Fedora dependency and Rust nightly installer |
+| `CONTEXT.md` | Design context, system boundaries, and architectural decisions |
+| `docs/agents/BUILD-NOTES.md` | Measured toolchain, `gpui 0.3.0`, and `zbus 6` notes |
+
+## License
+
+MIT

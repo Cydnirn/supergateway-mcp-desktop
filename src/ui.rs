@@ -7,19 +7,54 @@
 //! results come back through channels that wake the gpui entity, so nothing
 //! blocking ever runs on the UI thread.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AsyncApp, Context, FontWeight, Render, SharedString, Window, div};
+use gpui::{AsyncApp, Context, FontWeight, Render, SharedString, Window, div, px};
 
 use crate::health::{self, Health, PublicIngress};
+use crate::scrollbar;
 use crate::secrets::{self, Pin, REVEAL_SECS};
 use crate::systemd::{self, ActionOutcome, Systemd, UnitState};
 use crate::theme::{Mode, Palette};
 
 const MAX_LOG_LINES: usize = 2000;
 const WARN_SUPER_DOWN: &str = "supergateway stopped — oauth-front will answer 502";
+const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+const SERVE_CMD: &str = "tailscale serve --bg --https=443 http://127.0.0.1:8443";
+const FUNNEL_CMD: &str = "tailscale funnel --bg --https=443 http://127.0.0.1:8443";
+const GEMINI_URL: &str = "https://gemini.google.com";
+const TAILSCALE_ADMIN_URL: &str = "https://login.tailscale.com/f/funnel?node=nVY33WoH3721CNTRL";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Status,
+    Connect,
+}
+
+/// Values that click-to-copy can place on the clipboard. The PIN's text is
+/// supplied from the in-memory `Pin` only while revealed, never held here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyTarget {
+    McpUrl,
+    ServeCmd,
+    FunnelCmd,
+    Pin,
+}
+
+impl CopyTarget {
+    fn text(self) -> Option<&'static str> {
+        match self {
+            CopyTarget::McpUrl => Some(health::PUBLIC_URL),
+            CopyTarget::ServeCmd => Some(SERVE_CMD),
+            CopyTarget::FunnelCmd => Some(FUNNEL_CMD),
+            CopyTarget::Pin => None,
+        }
+    }
+}
 
 /// One unit's view row.
 #[derive(Clone)]
@@ -179,12 +214,20 @@ pub struct Panel {
     pin_last_remaining: Option<u64>,
     pin_error: Option<SharedString>,
     mode: Mode,
+    page: Page,
+    connect_scroll: gpui::ScrollHandle,
+    /// Which copyable value was last clicked and when, for the inline
+    /// "Copied" confirmation. Expires on the UI pump tick.
+    copied: Option<(CopyTarget, Instant)>,
     refresh_tx: tokio::sync::mpsc::UnboundedSender<()>,
     rx_snapshot: Option<Receiver<Snapshot>>,
     rx_verb: Option<Receiver<VerbDone>>,
     rx_logs: Option<Receiver<LogEntry>>,
     rx_pin: Option<Receiver<Result<Pin, String>>>,
     rt: tokio::runtime::Handle,
+    /// Set while the primary button is held on the client-side titlebar's drag
+    /// area; the next mouse move hands the drag to the compositor.
+    titlebar_drag: Rc<Cell<bool>>,
 }
 
 impl Panel {
@@ -220,12 +263,16 @@ impl Panel {
             pin_last_remaining: None,
             pin_error: None,
             mode,
+            page: Page::Status,
+            connect_scroll: gpui::ScrollHandle::new(),
+            copied: None,
             refresh_tx,
             rx_snapshot: None,
             rx_verb: None,
             rx_logs: None,
             rx_pin: None,
             rt,
+            titlebar_drag: Rc::new(Cell::new(false)),
         };
         panel.spawn_workers(cx, refresh_rx);
         panel
@@ -468,6 +515,14 @@ impl Panel {
             }
         }
 
+        // Clear the transient click-to-copy confirmation.
+        if let Some((_, at)) = self.copied
+            && at.elapsed() >= COPY_FEEDBACK
+        {
+            self.copied = None;
+            changed = true;
+        }
+
         if changed {
             cx.notify();
         }
@@ -615,6 +670,66 @@ impl Panel {
         cx.notify();
     }
 
+    /// Keep Follow in step with the user's manual scrolling: scrolling away
+    /// from the bottom pauses tailing, returning to the bottom resumes it.
+    fn sync_log_follow(&mut self, cx: &mut Context<Self>) {
+        let max = self.log_scroll.max_offset().y;
+        let at_bottom =
+            max <= px(0.0) || self.log_scroll.offset().y <= -max + px(1.0);
+        if self.log_follow != at_bottom {
+            self.log_follow = at_bottom;
+            cx.notify();
+        }
+    }
+
+    fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
+    fn copy_target(&mut self, target: CopyTarget, cx: &mut Context<Self>) {
+        let text = match target {
+            // Only reachable while the PIN is already revealed; copying is an
+            // explicit click on the shown PIN, never a file read.
+            CopyTarget::Pin => self.pin.as_ref().map(|pin| pin.as_str().to_string()),
+            _ => target.text().map(str::to_string),
+        };
+        let Some(text) = text else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.copied = Some((target, Instant::now()));
+        cx.notify();
+    }
+
+    fn is_copied(&self, target: CopyTarget) -> bool {
+        matches!(&self.copied, Some((current, _)) if *current == target)
+    }
+
+    fn copied_label(&self, target: CopyTarget, p: &Palette) -> impl IntoElement {
+        let active = self.is_copied(target);
+        div()
+            .text_xs()
+            .text_color(if active { p.ok } else { p.muted })
+            .child(if active { "Copied" } else { "click to copy" })
+    }
+
+    fn copyable_url(&self, id: &'static str, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let copied = self.is_copied(CopyTarget::McpUrl);
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .text_color(if copied { p.ok } else { p.accent })
+            .hover(|s| s.text_color(p.text))
+            .on_click(cx.listener(|this, _, _, cx| this.copy_target(CopyTarget::McpUrl, cx)))
+            .child(SharedString::from(health::PUBLIC_URL))
+    }
+
     fn header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (ok, total) = self
             .rows()
@@ -690,6 +805,32 @@ impl Panel {
                     ),
             )
             .child(status_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.button(
+                        "btn-tab-status",
+                        "Status",
+                        p,
+                        p.accent,
+                        false,
+                        self.page == Page::Status,
+                        cx,
+                        |this, cx| this.set_page(Page::Status, cx),
+                    ))
+                    .child(self.button(
+                        "btn-tab-connect",
+                        "Connect",
+                        p,
+                        p.accent,
+                        false,
+                        self.page == Page::Connect,
+                        cx,
+                        |this, cx| this.set_page(Page::Connect, cx),
+                    )),
+            )
     }
 
     fn rows(&self) -> [&UnitRow; 2] {
@@ -863,10 +1004,11 @@ impl Panel {
             ))
     }
 
-    fn ingress_line(&self, p: &Palette) -> impl IntoElement {
+    fn ingress_line(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let published = matches!(self.ingress, PublicIngress::Served);
         div()
             .flex()
+            .items_center()
             .gap_2()
             .text_xs()
             .child(
@@ -874,11 +1016,8 @@ impl Panel {
                     .text_color(if published { p.ok } else { p.warn })
                     .child(format!("ingress: {}", self.ingress.label())),
             )
-            .child(
-                div()
-                    .text_color(p.muted)
-                    .child(SharedString::from(health::PUBLIC_URL)),
-            )
+            .child(self.copyable_url("copy-ingress-url", p, cx))
+            .child(self.copied_label(CopyTarget::McpUrl, p))
     }
 
     fn pin_band(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -886,10 +1025,27 @@ impl Panel {
         let remaining = self.pin_last_remaining.unwrap_or(0);
 
         let body: gpui::AnyElement = if let Some(pin) = &self.pin {
+            let copied = self.is_copied(CopyTarget::Pin);
             div()
-                .text_lg()
-                .text_color(p.warn)
-                .child(SharedString::from(pin.as_str().to_string()))
+                .id("copy-pin")
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .text_color(if copied { p.ok } else { p.warn })
+                .hover(|s| s.text_color(p.text))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_target(CopyTarget::Pin, cx)))
+                .child(
+                    div()
+                        .text_lg()
+                        .child(SharedString::from(pin.as_str().to_string())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if copied { p.ok } else { p.muted })
+                        .child(if copied { "Copied" } else { "click to copy" }),
+                )
                 .into_any_element()
         } else if let Some(err) = &self.pin_error {
             div()
@@ -956,6 +1112,294 @@ impl Panel {
             )
     }
 
+    fn link(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        url: &'static str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .text_xs()
+            .text_color(p.accent)
+            .hover(|s| s.text_color(p.text))
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
+            .child(label)
+    }
+
+    fn copyable_command(
+        &self,
+        id: &'static str,
+        target: CopyTarget,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let copied = self.is_copied(target);
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(p.log_bg)
+            .border_1()
+            .border_color(if copied { p.ok } else { p.border })
+            .cursor_pointer()
+            .hover(|s| s.border_color(p.accent))
+            .on_click(cx.listener(move |this, _, _, cx| this.copy_target(target, cx)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.accent)
+                    .child(SharedString::from(target.text().unwrap_or_default())),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if copied { p.ok } else { p.muted })
+                    .child(if copied { "Copied" } else { "click to copy" }),
+            )
+    }
+
+    fn connect_banner(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let healthy_units = self
+            .rows()
+            .iter()
+            .filter(|r| r.state.running() && r.health.is_ok())
+            .count();
+        let published = matches!(self.ingress, PublicIngress::Served);
+        let healthy = healthy_units == 2 && published;
+        let message = if healthy {
+            "Gateway is healthy and the public ingress is published.".to_string()
+        } else {
+            format!(
+                "Gateway not ready: {healthy_units}/2 units healthy · ingress: {}",
+                self.ingress.label()
+            )
+        };
+        let tone = if healthy { p.ok } else { p.warn };
+
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded_md()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(div().size_2().rounded_full().bg(tone))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tone)
+                            .whitespace_normal()
+                            .child(message),
+                    ),
+            );
+        if healthy {
+            row
+        } else {
+            row.child(self.button(
+                "btn-connect-go-status",
+                "Go to Status",
+                p,
+                p.warn,
+                false,
+                false,
+                cx,
+                |this, cx| this.set_page(Page::Status, cx),
+            ))
+        }
+    }
+
+    fn connect_page(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = |title: &'static str, p: &Palette| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(title),
+                )
+        };
+        let paragraph = |text: &'static str, p: &Palette| {
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child(text)
+        };
+
+        let noop_scroll: scrollbar::ScrollCallback = Rc::new(|_, _| {});
+        let scrollbar = scrollbar::vertical(
+            "connect-scrollbar",
+            &self.connect_scroll,
+            p.muted,
+            p.accent,
+            noop_scroll,
+        );
+
+        let url_card = card("MCP server URL", p)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_base()
+                    .child(self.copyable_url("copy-connect-url", p, cx))
+                    .child(self.copied_label(CopyTarget::McpUrl, p)),
+            )
+            .child(paragraph(
+                "Use this exact URL in Gemini's “Add a custom app” dialog. Click it to copy.",
+                p,
+            ));
+
+        let publish_card = card("1. Publish the public ingress", p)
+            .child(paragraph(
+                "One-time in the Tailscale admin console, enable Serve (and Funnel if you want it reachable from outside your tailnet).",
+                p,
+            ))
+            .child(self.link(
+                "link-tailscale-admin",
+                "Open the Tailscale admin console",
+                TAILSCALE_ADMIN_URL,
+                p,
+                cx,
+            ))
+            .child(paragraph("Publish the OAuth front on this machine:", p))
+            .child(self.copyable_command(
+                "copy-serve-cmd",
+                CopyTarget::ServeCmd,
+                p,
+                cx,
+            ))
+            .child(paragraph("Or, for the public internet:", p))
+            .child(self.copyable_command(
+                "copy-funnel-cmd",
+                CopyTarget::FunnelCmd,
+                p,
+                cx,
+            ))
+            .child(paragraph(
+                "This panel reports the ingress state but does not change it.",
+                p,
+            ));
+
+        let gemini_card = card("2. Add the custom app in Gemini", p)
+            .child(paragraph(
+                "On a computer open gemini.google.com → Settings → Connected Apps (or Personal Intelligence → Connected Apps) → Custom apps → Add a custom app.",
+                p,
+            ))
+            .child(self.link(
+                "link-gemini",
+                "Open gemini.google.com",
+                GEMINI_URL,
+                p,
+                cx,
+            ))
+            .child(paragraph("Paste the MCP server URL above as the app URL.", p));
+
+        let pin_card = card("3. Approve with the PIN", p)
+            .child(paragraph(
+                "Gemini opens a consent page. Read it, then enter the approval PIN from ~/mcp-gateway/secrets/approve-pin. Five wrong attempts in 10 minutes lock consent for 10 minutes.",
+                p,
+            ))
+            .child(paragraph(
+                "The PIN is never shown automatically. Reveal it on the Status page; it hides again after 30 s.",
+                p,
+            ))
+            .child(self.button(
+                "btn-connect-pin-status",
+                "Go to Status to reveal the PIN",
+                p,
+                p.accent,
+                false,
+                false,
+                cx,
+                |this, cx| this.set_page(Page::Status, cx),
+            ));
+
+        let chat_card = card("4. Use the app in a chat", p)
+            .child(paragraph("In a Gemini chat, type @ and pick the app.", p))
+            .child(paragraph(
+                "Custom apps are currently limited to US, 18+, personal Google accounts, English, and History on. If the menu is missing, that is Google's gate, not this server.",
+                p,
+            ));
+
+        let access_card = card("What Gemini can access", p)
+            .child(paragraph(
+                "Shell tools run commands and read/write files as cydnirn on this computer. Browser tools drive a separate, isolated Chrome profile that never inherits your logged-in sessions.",
+                p,
+            ))
+            .child(paragraph(
+                "Gemini's own confirmations are a convenience, not a security boundary — the approval PIN and revocation are.",
+                p,
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap_3()
+            .child(self.connect_banner(p, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("connect-scroller")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.connect_scroll)
+                            .gap_3()
+                            .pr_4()
+                            .pb_2()
+                            .child(url_card)
+                            .child(publish_card)
+                            .child(gemini_card)
+                            .child(pin_card)
+                            .child(chat_card)
+                            .child(access_card),
+                    )
+                    .child(scrollbar),
+            )
+    }
+
     fn log_pane(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.logs.len();
         let visible: Vec<&LogEntry> = self
@@ -964,11 +1408,23 @@ impl Panel {
             .filter(|entry| self.log_filter.matches(entry.source))
             .collect();
         let visible_count = visible.len();
+        let on_user_scroll: scrollbar::ScrollCallback = {
+            let listener = cx.listener(|this, _: &(), _window, cx| this.sync_log_follow(cx));
+            Rc::new(move |window, cx| listener(&(), window, cx))
+        };
+        let log_scrollbar = scrollbar::vertical(
+            "log-scrollbar",
+            &self.log_scroll,
+            p.muted,
+            p.accent,
+            on_user_scroll,
+        );
 
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.0))
             .gap_1()
             .child(
                 div()
@@ -1051,8 +1507,13 @@ impl Panel {
             )
             .child(
                 div()
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
+                    .min_h(px(0.0))
                     .p_2()
+                    .pr_3()
                     .rounded_md()
                     .bg(p.log_bg)
                     .border_1()
@@ -1061,14 +1522,24 @@ impl Panel {
                     .child(
                         // `.id()` promotes a Div to Stateful, which is what makes
                         // `overflow_y_scroll` and `track_scroll` available: both
-                        // live on StatefulInteractiveElement, not on Div.
+                        // live on StatefulInteractiveElement, not on Div. The
+                        // min-height chain keeps the viewport bounded so Taffy
+                        // shrinks it instead of growing past the window.
                         div()
                             .id("log-scroller")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.log_scroll)
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.log_scroll)
+                            .on_scroll(cx.listener(
+                                |this, _event: &gpui::ScrollEvent, _window, cx| {
+                                    this.sync_log_follow(cx);
+                                },
+                            ))
                             .children(visible.into_iter().map(|entry| {
                                 let tag_color = match entry.source {
                                     LogSource::Super => p.accent,
@@ -1076,21 +1547,28 @@ impl Panel {
                                 };
                                 div()
                                     .flex()
+                                    .items_start()
                                     .gap_1()
+                                    .w_full()
                                     .text_xs()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_color(tag_color)
                                             .child(SharedString::from(entry.source.tag())),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
                                             .text_color(p.muted)
                                             .child(entry.line.clone()),
                                     )
                                     .into_any_element()
                             })),
-                    ),
+                    )
+                    .child(log_scrollbar),
             )
     }
 }
@@ -1319,31 +1797,47 @@ impl Verb {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.mode.palette();
         let super_row = self.supergateway.clone();
         let front_row = self.oauth_front.clone();
+        let titlebar = crate::titlebar::render(w, &p, self.titlebar_drag.clone());
+        let resize_zones = crate::titlebar::resize_zones(w);
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap_3()
+            .p_4()
+            .child(self.header(&p, cx));
+        let body = match self.page {
+            Page::Status => body
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().flex_1().child(self.unit_card(&super_row, &p, cx)))
+                        .child(div().flex_1().child(self.unit_card(&front_row, &p, cx))),
+                )
+                .child(self.actions(&p, cx))
+                .child(self.ingress_line(&p, cx))
+                .child(self.pin_band(&p, cx))
+                .child(self.log_pane(&p, cx)),
+            Page::Connect => body.child(self.connect_page(&p, cx)),
+        };
 
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
             .bg(p.bg)
             .text_color(p.text)
-            .child(self.header(&p, cx))
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().child(self.unit_card(&super_row, &p, cx)))
-                    .child(div().flex_1().child(self.unit_card(&front_row, &p, cx))),
-            )
-            .child(self.actions(&p, cx))
-            .child(self.ingress_line(&p))
-            .child(self.pin_band(&p, cx))
-            .child(self.log_pane(&p, cx))
+            .child(titlebar)
+            .child(body)
+            .children(resize_zones)
     }
 }
 
@@ -1385,6 +1879,23 @@ mod tests {
             exit_status: 1,
             result: "exit-code".into(),
         }
+    }
+
+    #[test]
+    fn copy_targets_hold_the_exact_expected_strings() {
+        assert_eq!(
+            CopyTarget::McpUrl.text(),
+            Some("https://makoto.tail6f7724.ts.net/mcp")
+        );
+        assert_eq!(
+            CopyTarget::ServeCmd.text(),
+            Some("tailscale serve --bg --https=443 http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            CopyTarget::FunnelCmd.text(),
+            Some("tailscale funnel --bg --https=443 http://127.0.0.1:8443")
+        );
+        assert_eq!(CopyTarget::Pin.text(), None);
     }
 
     #[test]

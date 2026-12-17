@@ -7,9 +7,11 @@
 //! Built against gpui 0.3.0, which requires nightly (see rust-toolchain.toml).
 
 mod health;
+mod scrollbar;
 mod secrets;
 mod systemd;
 mod theme;
+mod titlebar;
 mod ui;
 
 use gpui::{
@@ -37,6 +39,7 @@ fn main() {
         let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("MCP Gateway".into()),
                     ..Default::default()

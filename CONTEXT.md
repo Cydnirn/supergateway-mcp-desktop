@@ -39,7 +39,7 @@ four commands. The app puts those on one screen.
 | 1 | Nightly toolchain pinned by date | gpui 0.3.0 cannot compile on stable 1.99.0 |
 | 2 | D-Bus `PropertiesChanged` instead of polling | Instant state, and the signal carries the failure reason |
 | 3 | PIN behind click-to-reveal + 30 s auto-hide | A shell-granting secret in a window is a shoulder-surfing target |
-| 4 | No tray icon, no quit button | Ctrl+C is enough; a tray adds a dependency and a lifecycle |
+| 4 | No tray icon, no separate quit button | Titlebar X / Alt+F4 / Ctrl+C exit; a tray adds a dependency and a lifecycle |
 | 5 | Health is port + `/healthz`, not process exit code | systemd says `active` for a process that answers nothing |
 
 ## Out of scope
