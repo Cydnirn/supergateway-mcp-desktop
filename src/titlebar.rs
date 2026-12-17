@@ -11,13 +11,10 @@
 //! empty elements so the native titlebar and WM resize border are not
 //! duplicated.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, CursorStyle, Decorations, FontWeight, MouseButton, ResizeEdge, Tiling, Window,
-    WindowControlArea, div, px,
+    AnyElement, App, CursorStyle, Decorations, Entity, FontWeight, MouseButton, ResizeEdge, Tiling,
+    Window, WindowControlArea, div, px,
 };
 
 use crate::theme::Palette;
@@ -54,16 +51,17 @@ fn edge_live(edge: ResizeEdge, tiling: Tiling, maximized: bool) -> bool {
 
 /// Render the title strip, or an empty element when the window uses native
 /// server-side decorations.
-pub fn render(window: &mut Window, p: &Palette, drag_armed: Rc<Cell<bool>>) -> AnyElement {
+pub fn render(window: &mut Window, cx: &mut App, p: &Palette) -> AnyElement {
     if !matches!(window.window_decorations(), Decorations::Client { .. }) {
         return div().into_any_element();
     }
 
     let controls = window.window_controls();
     let maximized = window.is_maximized();
+    let drag_armed: Entity<bool> =
+        window.use_keyed_state("titlebar-drag-armed", cx, |_, _| false);
 
-    let on_click_armed = drag_armed.clone();
-    let mut drag_area = div()
+    let drag_area = div()
         .id("titlebar-drag")
         .window_control_area(WindowControlArea::Drag)
         .flex()
@@ -80,38 +78,43 @@ pub fn render(window: &mut Window, p: &Palette, drag_armed: Rc<Cell<bool>>) -> A
         )
         .on_mouse_down(MouseButton::Left, {
             let armed = drag_armed.clone();
-            move |_, _, _| armed.set(true)
+            move |_, _, cx| {
+                armed.update(cx, |armed, _| *armed = true);
+            }
         })
         .on_mouse_up(MouseButton::Left, {
             let armed = drag_armed.clone();
-            move |_, _, _| armed.set(false)
+            move |_, _, cx| {
+                armed.update(cx, |armed, _| *armed = false);
+            }
         })
         .on_mouse_down_out({
             let armed = drag_armed.clone();
-            move |_, _, _| armed.set(false)
+            move |_, _, cx| {
+                armed.update(cx, |armed, _| *armed = false);
+            }
         })
         .on_mouse_move({
             let armed = drag_armed.clone();
-            move |_, window, _| {
-                if armed.replace(false) {
+            move |_, window, cx| {
+                if armed.update(cx, |armed, _| std::mem::replace(armed, false)) {
                     window.start_window_move();
                 }
             }
         })
-        .on_click(move |event, window, _| {
-            on_click_armed.set(false);
+        .on_click(move |event, window, cx| {
+            drag_armed.update(cx, |armed, _| *armed = false);
             if event.click_count() == 2 {
                 window.zoom_window();
             }
+        })
+        .when(controls.window_menu, |el| {
+            el.on_mouse_down(MouseButton::Right, |event, window, _| {
+                window.show_window_menu(event.position)
+            })
         });
 
-    if controls.window_menu {
-        drag_area = drag_area.on_mouse_down(MouseButton::Right, |event, window, _| {
-            window.show_window_menu(event.position)
-        });
-    }
-
-    let mut bar = div()
+    let bar = div()
         .id("titlebar")
         .flex()
         .items_center()
@@ -121,28 +124,27 @@ pub fn render(window: &mut Window, p: &Palette, drag_armed: Rc<Cell<bool>>) -> A
         .bg(p.surface)
         .border_b_1()
         .border_color(p.border)
-        .child(drag_area);
-
-    if controls.minimize {
-        bar = bar.child(control_button(
-            "titlebar-min",
-            "─",
-            p,
-            WindowControlArea::Min,
-            |window| window.minimize_window(),
-        ));
-    }
-    if controls.maximize {
-        bar = bar.child(control_button(
-            "titlebar-max",
-            maximize_glyph(maximized),
-            p,
-            WindowControlArea::Max,
-            |window| window.zoom_window(),
-        ));
-    }
-    // Close is always supported; there is no `close` flag on WindowControls.
-    bar = bar.child(close_button(p));
+        .child(drag_area)
+        .when(controls.minimize, |bar| {
+            bar.child(control_button(
+                "titlebar-min",
+                "─",
+                p,
+                WindowControlArea::Min,
+                |window| window.minimize_window(),
+            ))
+        })
+        .when(controls.maximize, |bar| {
+            bar.child(control_button(
+                "titlebar-max",
+                maximize_glyph(maximized),
+                p,
+                WindowControlArea::Max,
+                |window| window.zoom_window(),
+            ))
+        })
+        // Close is always supported; there is no `close` flag on WindowControls.
+        .child(close_button(p));
 
     bar.into_any_element()
 }

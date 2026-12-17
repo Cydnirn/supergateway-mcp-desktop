@@ -1,14 +1,13 @@
-//! A vertical scrollbar overlay for `Overflow::Scroll` containers.
+//! A vertical scrollbar overlay for scrollable panes.
 //!
 //! gpui 0.3.0 scrolls with the wheel/trackpad but paints no scrollbar of its
 //! own, so the log pane draws a thin draggable thumb over its right edge.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, MouseButton, Pixels, Rgba, ScrollHandle, Window, canvas, div, fill, point,
-    prelude::*, px, size,
+    App, Bounds, Entity, ListState, MouseButton, Pixels, Rgba, ScrollHandle, Window, canvas, div,
+    fill, point, prelude::*, px, size,
 };
 
 /// Width of the strip that receives scrollbar presses.
@@ -26,6 +25,42 @@ const TRACK_RIGHT_INSET: Pixels = px(2.0);
 
 /// Callback fired after a user scroll interaction changes the handle.
 pub type ScrollCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The scroll offsets the overlay reads and writes. Implemented for both
+/// `ScrollHandle` (`track_scroll` containers) and `ListState` (virtualized lists).
+pub trait ScrollTarget: Clone + 'static {
+    fn offset_y(&self) -> Pixels;
+    fn max_offset_y(&self) -> Pixels;
+    fn set_offset_y(&self, y: Pixels);
+}
+
+impl ScrollTarget for ScrollHandle {
+    fn offset_y(&self) -> Pixels {
+        self.offset().y
+    }
+
+    fn max_offset_y(&self) -> Pixels {
+        self.max_offset().y
+    }
+
+    fn set_offset_y(&self, y: Pixels) {
+        self.set_offset(point(px(0.0), y));
+    }
+}
+
+impl ScrollTarget for ListState {
+    fn offset_y(&self) -> Pixels {
+        self.scroll_px_offset_for_scrollbar().y
+    }
+
+    fn max_offset_y(&self) -> Pixels {
+        self.max_offset_for_scrollbar().y
+    }
+
+    fn set_offset_y(&self, y: Pixels) {
+        self.set_offset_from_scrollbar(point(px(0.0), y));
+    }
+}
 
 fn thumb_height(viewport: f32, max: f32) -> f32 {
     let content = viewport + max;
@@ -59,13 +94,7 @@ fn thumb_bounds(track: Bounds<Pixels>, offset: Pixels, max: Pixels) -> Option<Bo
 
 /// Scroll offset for a pointer dragged to `pointer_y`, given the pointer grab
 /// offset inside the thumb. Returns a non-positive gpui scroll offset.
-fn offset_for_drag(
-    viewport: f32,
-    track_top: f32,
-    pointer_y: f32,
-    grab: f32,
-    max: f32,
-) -> f32 {
+fn offset_for_drag(viewport: f32, track_top: f32, pointer_y: f32, grab: f32, max: f32) -> f32 {
     if max <= 0.0 || viewport <= 0.0 {
         return 0.0;
     }
@@ -97,8 +126,8 @@ impl Default for Drag {
     }
 }
 
-fn drag_to(scroll: &ScrollHandle, track: Bounds<Pixels>, pointer_y: Pixels, grab: f32) {
-    let max = scroll.max_offset().y;
+fn drag_to<T: ScrollTarget>(target: &T, track: Bounds<Pixels>, pointer_y: Pixels, grab: f32) {
+    let max = target.max_offset_y();
     let offset = offset_for_drag(
         track.size.height.as_f32(),
         track.top().as_f32(),
@@ -106,39 +135,41 @@ fn drag_to(scroll: &ScrollHandle, track: Bounds<Pixels>, pointer_y: Pixels, grab
         grab,
         max.as_f32(),
     );
-    scroll.set_offset(point(px(0.0), px(offset)));
+    target.set_offset_y(px(offset));
 }
 
 /// Render the draggable vertical scrollbar overlay in the right edge of its
 /// (relative-positioned) parent. `on_user_scroll` runs after a drag or track
 /// press changes the handle so the host can update follow state.
-pub fn vertical(
+pub fn vertical<T: ScrollTarget>(
     id: &'static str,
-    scroll: &ScrollHandle,
+    target: &T,
     thumb_color: Rgba,
     active_color: Rgba,
     on_user_scroll: ScrollCallback,
-) -> impl IntoElement {
-    let drag = Rc::new(Cell::new(Drag::default()));
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<T> {
+    // Persist across frames: `window.refresh()` during a drag re-runs render,
+    // and allocating fresh state per frame would wipe `track` and `active`.
+    let drag: Entity<Drag> = window.use_keyed_state(id, cx, |_, _| Drag::default());
+
     let prepaint_drag = drag.clone();
     let paint_drag = drag.clone();
-    let paint_scroll = scroll.clone();
+    let paint_target = target.clone();
 
     let thumb = canvas(
-        move |bounds, _window, _cx| {
-            let mut state = prepaint_drag.get();
-            state.track = Some(bounds);
-            prepaint_drag.set(state);
+        move |bounds, _window, cx| {
+            prepaint_drag.update(cx, |state, _| {
+                state.track = Some(bounds);
+            });
         },
-        move |bounds, (), window, _cx| {
-            let Some(rect) = thumb_bounds(
-                bounds,
-                paint_scroll.offset().y,
-                paint_scroll.max_offset().y,
-            ) else {
+        move |bounds, (), window, cx| {
+            let Some(rect) = thumb_bounds(bounds, paint_target.offset_y(), paint_target.max_offset_y())
+            else {
                 return;
             };
-            let color = if drag_active(&paint_drag) {
+            let color = if paint_drag.read(cx).active {
                 active_color
             } else {
                 thumb_color
@@ -149,10 +180,10 @@ pub fn vertical(
     .size_full();
 
     let down_drag = drag.clone();
-    let down_scroll = scroll.clone();
+    let down_target = target.clone();
     let down_notify = on_user_scroll.clone();
     let move_drag = drag.clone();
-    let move_scroll = scroll.clone();
+    let move_target = target.clone();
     let move_notify = on_user_scroll.clone();
     let up_drag = drag.clone();
     let up_notify = on_user_scroll.clone();
@@ -167,15 +198,13 @@ pub fn vertical(
         .right(TRACK_RIGHT_INSET)
         .w(TRACK_WIDTH)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            let state = down_drag.get();
+            let state = *down_drag.read(cx);
             let Some(track) = state.track else {
                 return;
             };
-            let Some(thumb) = thumb_bounds(
-                track,
-                down_scroll.offset().y,
-                down_scroll.max_offset().y,
-            ) else {
+            let Some(thumb) =
+                thumb_bounds(track, down_target.offset_y(), down_target.max_offset_y())
+            else {
                 return;
             };
             let y = event.position.y;
@@ -185,55 +214,46 @@ pub fn vertical(
             } else {
                 // Clicking the track jumps the thumb so it centres on the pointer.
                 next.grab = thumb.size.height.as_f32() / 2.0;
-                drag_to(&down_scroll, track, y, next.grab);
+                drag_to(&down_target, track, y, next.grab);
                 down_notify(window, cx);
             }
             next.active = true;
-            down_drag.set(next);
+            down_drag.update(cx, |state, _| *state = next);
             window.refresh();
             cx.stop_propagation();
         })
         .on_mouse_move(move |event, window, cx| {
-            let mut state = move_drag.get();
+            let state = *move_drag.read(cx);
             if !state.active {
                 return;
             }
             if !event.dragging() {
-                state.active = false;
-                move_drag.set(state);
+                move_drag.update(cx, |state, _| state.active = false);
                 window.refresh();
                 return;
             }
             let Some(track) = state.track else {
                 return;
             };
-            drag_to(&move_scroll, track, event.position.y, state.grab);
+            drag_to(&move_target, track, event.position.y, state.grab);
             move_notify(window, cx);
             window.refresh();
         })
         .on_mouse_up(MouseButton::Left, move |_event, window, cx| {
-            let mut state = up_drag.get();
-            if state.active {
-                state.active = false;
-                up_drag.set(state);
+            if up_drag.read(cx).active {
+                up_drag.update(cx, |state, _| state.active = false);
                 up_notify(window, cx);
                 window.refresh();
             }
         })
         .on_mouse_up_out(MouseButton::Left, move |_event, window, cx| {
-            let mut state = out_drag.get();
-            if state.active {
-                state.active = false;
-                out_drag.set(state);
+            if out_drag.read(cx).active {
+                out_drag.update(cx, |state, _| state.active = false);
                 out_notify(window, cx);
                 window.refresh();
             }
         })
         .child(thumb)
-}
-
-fn drag_active(drag: &Rc<Cell<Drag>>) -> bool {
-    drag.get().active
 }
 
 #[cfg(test)]

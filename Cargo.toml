@@ -2,15 +2,15 @@
 name = "supergateway-mcp-desktop"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 description = "Desktop control panel for this machine's MCP gateway (Supergateway + OAuth front)"
 license = "MIT"
 
 [dependencies]
-# gpui 0.3.0 needs nightly: gpui-macros uses the unstable `trim_prefix_suffix`.
 # Windowing backends (`wayland`, `x11`) live on `gpui_platform` in 0.3.0; putting
 # them only on `gpui` leaves `gpui_platform_linux` in headless mode.
-gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
-gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "io-util", "sync"] }
 anyhow = "1.0.105"

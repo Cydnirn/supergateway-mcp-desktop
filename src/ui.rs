@@ -7,9 +7,7 @@
 //! results come back through channels that wake the gpui entity, so nothing
 //! blocking ever runs on the UI thread.
 
-use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -200,7 +198,9 @@ pub struct Panel {
     logs: Vec<LogEntry>,
     log_filter: LogFilter,
     log_follow: bool,
-    log_scroll: gpui::ScrollHandle,
+    log_list: gpui::ListState,
+    /// Indices into `logs` matching `log_filter`, in display order.
+    visible_logs: Vec<usize>,
     /// Set while a start/stop is in flight, so buttons cannot double-fire.
     busy: bool,
     status: VerbNotice,
@@ -216,24 +216,30 @@ pub struct Panel {
     mode: Mode,
     page: Page,
     connect_scroll: gpui::ScrollHandle,
-    /// Which copyable value was last clicked and when, for the inline
-    /// "Copied" confirmation. Expires on the UI pump tick.
-    copied: Option<(CopyTarget, Instant)>,
+    /// Which copyable value was last clicked, for the inline "Copied"
+    /// confirmation. Expires via `copied_timer_task`.
+    copied: Option<CopyTarget>,
     refresh_tx: tokio::sync::mpsc::UnboundedSender<()>,
-    rx_snapshot: Option<Receiver<Snapshot>>,
-    rx_verb: Option<Receiver<VerbDone>>,
-    rx_logs: Option<Receiver<LogEntry>>,
-    rx_pin: Option<Receiver<Result<Pin, String>>>,
     rt: tokio::runtime::Handle,
-    /// Set while the primary button is held on the client-side titlebar's drag
-    /// area; the next mouse move hands the drag to the compositor.
-    titlebar_drag: Rc<Cell<bool>>,
+    _subscriptions: Vec<gpui::Subscription>,
+    _tasks: Vec<gpui::Task<()>>,
+    verb_task: Option<gpui::Task<()>>,
+    pin_load_task: Option<gpui::Task<()>>,
+    pin_countdown_task: Option<gpui::Task<()>>,
+    copied_timer_task: Option<gpui::Task<()>>,
 }
 
 impl Panel {
-    pub fn new(cx: &mut Context<Self>, rt: tokio::runtime::Handle) -> Self {
-        let mode = Mode::detect();
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        let mode = Mode::from_appearance(window.appearance());
         let (refresh_tx, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let log_list =
+            gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.0));
+        log_list.set_follow_mode(gpui::FollowMode::Tail);
         let mut panel = Self {
             supergateway: UnitRow {
                 name: systemd::SUPER,
@@ -253,7 +259,8 @@ impl Panel {
             logs: Vec::new(),
             log_filter: LogFilter::All,
             log_follow: true,
-            log_scroll: gpui::ScrollHandle::new(),
+            log_list,
+            visible_logs: Vec::new(),
             busy: false,
             status: VerbNotice::info("starting up"),
             verb_notice: None,
@@ -267,13 +274,37 @@ impl Panel {
             connect_scroll: gpui::ScrollHandle::new(),
             copied: None,
             refresh_tx,
-            rx_snapshot: None,
-            rx_verb: None,
-            rx_logs: None,
-            rx_pin: None,
             rt,
-            titlebar_drag: Rc::new(Cell::new(false)),
+            _subscriptions: Vec::new(),
+            _tasks: Vec::new(),
+            verb_task: None,
+            pin_load_task: None,
+            pin_countdown_task: None,
+            copied_timer_task: None,
         };
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.mode = Mode::from_appearance(window.appearance());
+            cx.notify();
+        });
+        panel._subscriptions.push(appearance_sub);
+        let scroll_listener = cx.listener(|this, event: &gpui::ListScrollEvent, window, cx| {
+            if this.log_follow != event.is_following_tail {
+                this.log_follow = event.is_following_tail;
+                cx.notify();
+            }
+            if !event.is_following_tail {
+                // Layout resumes tail-follow once the scroll reaches the
+                // bottom; re-read the list state after this frame lays out.
+                cx.on_next_frame(window, |this, _window, cx| {
+                    let following = this.log_list.is_following_tail();
+                    if this.log_follow != following {
+                        this.log_follow = following;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        panel.log_list.set_scroll_handler(scroll_listener);
         panel.spawn_workers(cx, refresh_rx);
         panel
     }
@@ -283,10 +314,8 @@ impl Panel {
         cx: &mut Context<Self>,
         refresh_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     ) {
-        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel::<Snapshot>();
-        let (log_tx, log_rx) = std::sync::mpsc::channel::<LogEntry>();
-        self.rx_snapshot = Some(snapshot_rx);
-        self.rx_logs = Some(log_rx);
+        let (snapshot_tx, snapshot_rx) = tokio::sync::mpsc::unbounded_channel::<Snapshot>();
+        let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel::<LogEntry>();
 
         // Wake the coordinator once at startup; the interval covers the rest.
         let _ = self.refresh_tx.send(());
@@ -381,151 +410,154 @@ impl Panel {
             });
         }
 
-        // UI drain ticker.
-        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let tick = this.update(cx, |panel, cx| panel.pump(cx));
-                if tick.is_err() {
-                    break;
+        // Snapshot consumer: awaits new observations and applies a drained batch
+        // on the UI thread, so there is no idle polling timer.
+        self._tasks
+            .push(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut snapshot_rx = snapshot_rx;
+                loop {
+                    let Some(first) = snapshot_rx.recv().await else {
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.dbus_error = Some("systemd coordinator stopped".into());
+                            if !panel.busy {
+                                panel.recompute_status();
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    };
+                    let mut snapshots = vec![first];
+                    while let Ok(next) = snapshot_rx.try_recv() {
+                        snapshots.push(next);
+                    }
+                    if this
+                        .update(cx, |panel, cx| {
+                            for snapshot in snapshots {
+                                panel.apply_snapshot(snapshot);
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-            }
-        })
-        .detach();
-    }
+            }));
 
-    /// Drain channels, expire the PIN reveal, and animate the countdown. Called
-    /// on a timer from the UI executor; never blocks on I/O.
-    fn pump(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-
-        let mut snapshots = Vec::new();
-        let mut snapshot_lost = false;
-        if let Some(rx) = &self.rx_snapshot {
-            loop {
-                match rx.try_recv() {
-                    Ok(snapshot) => snapshots.push(snapshot),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        snapshot_lost = true;
+        // Log consumer: awaits new journal lines and drains up to 500 per wake
+        // before updating the virtualized log list.
+        self._tasks
+            .push(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut log_rx = log_rx;
+                while let Some(first) = log_rx.recv().await {
+                    let mut entries = vec![first];
+                    while entries.len() < 500 {
+                        match log_rx.try_recv() {
+                            Ok(entry) => entries.push(entry),
+                            Err(_) => break,
+                        }
+                    }
+                    if this
+                        .update(cx, |panel, cx| {
+                            panel.push_logs(entries);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
-            }
-        }
-        for snapshot in snapshots {
-            self.apply_snapshot(snapshot);
-            changed = true;
-        }
-        if snapshot_lost {
-            self.dbus_error = Some("systemd coordinator stopped".into());
-            if !self.busy {
-                self.recompute_status();
-            }
-            changed = true;
-        }
+            }));
+    }
 
-        let verb_result = self.rx_verb.as_ref().map(|rx| rx.try_recv());
-        match verb_result {
-            Some(Ok(done)) => {
-                self.rx_verb = None;
-                self.busy = false;
-                let notice = verb_notice(done.verb, done.outcome);
-                self.status = notice.clone();
-                self.verb_notice = Some(notice);
-                let _ = self.refresh_tx.send(());
-                changed = true;
-            }
-            Some(Err(TryRecvError::Empty)) => {}
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.rx_verb = None;
-                self.busy = false;
-                let notice = VerbNotice::error("control task stopped unexpectedly");
-                self.status = notice.clone();
-                self.verb_notice = Some(notice);
-                changed = true;
-            }
-            None => {}
+    fn push_logs(&mut self, entries: Vec<LogEntry>) {
+        if entries.is_empty() {
+            return;
         }
-
-        if let Some(rx) = &self.rx_logs {
-            let mut received = 0;
-            loop {
-                match rx.try_recv() {
-                    Ok(entry) => {
-                        self.logs.push(entry);
-                        received += 1;
-                        if received > 500 {
-                            break;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break,
-                }
-            }
-            if received > 0 {
-                let overflow = self.logs.len().saturating_sub(MAX_LOG_LINES);
-                if overflow > 0 {
-                    self.logs.drain(0..overflow);
-                }
-                if self.log_follow {
-                    self.log_scroll.scroll_to_bottom();
-                }
-                changed = true;
-            }
-        }
-
-        if let Some(rx) = &self.rx_pin
-            && let Ok(result) = rx.try_recv()
-        {
-            match result {
-                Ok(pin) => {
-                    self.pin = Some(pin);
-                    self.pin_revealed_at = Some(Instant::now());
-                    self.pin_last_remaining = Some(REVEAL_SECS);
-                    self.pin_error = None;
-                }
-                Err(e) => {
-                    self.pin = None;
-                    self.pin_revealed_at = None;
-                    self.pin_last_remaining = None;
-                    self.pin_error = Some(e.into());
-                }
-            }
-            self.rx_pin = None;
-            changed = true;
-        }
-
-        // Auto-hide the PIN (CONTRACTS: it does not stay on screen) and repaint
-        // once for every displayed second so the countdown ticks smoothly.
-        if let Some(at) = self.pin_revealed_at {
-            if at.elapsed() >= Duration::from_secs(REVEAL_SECS) {
-                self.pin = None;
-                self.pin_revealed_at = None;
-                self.pin_last_remaining = None;
-                changed = true;
+        let old_visible_len = self.visible_logs.len();
+        let update = append_logs(
+            &mut self.logs,
+            &mut self.visible_logs,
+            self.log_filter,
+            entries,
+            MAX_LOG_LINES,
+        );
+        if update.trimmed_visible > 0 {
+            let anchor = self.log_list.logical_scroll_top();
+            self.log_list.reset(self.visible_logs.len());
+            if self.log_follow {
+                self.log_list.set_follow_mode(gpui::FollowMode::Tail);
+                self.log_list.scroll_to_end();
             } else {
-                let remaining = REVEAL_SECS.saturating_sub(at.elapsed().as_secs());
-                if self.pin_last_remaining != Some(remaining) {
-                    self.pin_last_remaining = Some(remaining);
-                    changed = true;
-                }
+                let remaining = self.visible_logs.len();
+                let item_ix = anchor
+                    .item_ix
+                    .saturating_sub(update.trimmed_visible)
+                    .min(remaining);
+                let offset_in_item =
+                    if anchor.item_ix >= update.trimmed_visible && item_ix < remaining {
+                        anchor.offset_in_item
+                    } else {
+                        px(0.0)
+                    };
+                self.log_list.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
+        } else if update.added_visible > 0 {
+            self.log_list
+                .splice(old_visible_len..old_visible_len, update.added_visible);
+            if self.log_follow {
+                self.log_list.scroll_to_end();
             }
         }
+    }
 
-        // Clear the transient click-to-copy confirmation.
-        if let Some((_, at)) = self.copied
-            && at.elapsed() >= COPY_FEEDBACK
-        {
-            self.copied = None;
-            changed = true;
+    fn rebuild_visible_logs(&mut self) {
+        self.visible_logs = visible_indices(&self.logs, self.log_filter);
+        self.log_list.reset(self.visible_logs.len());
+        if self.log_follow {
+            self.log_list.set_follow_mode(gpui::FollowMode::Tail);
+            self.log_list.scroll_to_end();
+        } else {
+            self.log_list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
         }
+    }
 
-        if changed {
-            cx.notify();
-        }
+    fn start_pin_countdown(&mut self, cx: &mut Context<Self>) {
+        self.pin_countdown_task =
+            Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut remaining = REVEAL_SECS;
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(1))
+                        .await;
+                    remaining = remaining.saturating_sub(1);
+                    let keep_going = this
+                        .update(cx, |panel, cx| {
+                            if panel.pin.is_none() || panel.pin_revealed_at.is_none() {
+                                return false;
+                            }
+                            if remaining == 0 {
+                                panel.pin = None;
+                                panel.pin_revealed_at = None;
+                                panel.pin_last_remaining = None;
+                            } else {
+                                panel.pin_last_remaining = Some(remaining);
+                            }
+                            cx.notify();
+                            remaining > 0
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
@@ -582,8 +614,7 @@ impl Panel {
         cx.notify();
 
         let rt = self.rt.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<VerbDone>();
-        self.rx_verb = Some(rx);
+        let (tx, rx) = tokio::sync::oneshot::channel::<VerbDone>();
 
         rt.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(20), async {
@@ -630,6 +661,22 @@ impl Panel {
             };
             let _ = tx.send(VerbDone { verb, outcome });
         });
+
+        self.verb_task =
+            Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                let done = rx.await;
+                let _ = this.update(cx, |panel, cx| {
+                    panel.busy = false;
+                    let notice = match done {
+                        Ok(done) => verb_notice(done.verb, done.outcome),
+                        Err(_) => VerbNotice::error("control task stopped unexpectedly"),
+                    };
+                    panel.status = notice.clone();
+                    panel.verb_notice = Some(notice);
+                    let _ = panel.refresh_tx.send(());
+                    cx.notify();
+                });
+            }));
     }
 
     fn reload_pin(&mut self, cx: &mut Context<Self>) {
@@ -638,46 +685,77 @@ impl Panel {
             self.pin = None;
             self.pin_revealed_at = None;
             self.pin_last_remaining = None;
+            self.pin_countdown_task = None;
             cx.notify();
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.rx_pin = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(Pin::load(secrets::PIN_PATH));
-        });
+        // Read the PIN off the UI thread only on this explicit click
+        // (CONTRACTS invariant 3).
+        let load = cx.background_spawn(async { Pin::load(secrets::PIN_PATH) });
+        self.pin_load_task =
+            Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = load.await;
+                let _ = this.update(cx, |panel, cx| {
+                    match result {
+                        Ok(pin) => {
+                            panel.pin = Some(pin);
+                            panel.pin_revealed_at = Some(Instant::now());
+                            panel.pin_last_remaining = Some(REVEAL_SECS);
+                            panel.pin_error = None;
+                            panel.start_pin_countdown(cx);
+                        }
+                        Err(e) => {
+                            panel.pin = None;
+                            panel.pin_revealed_at = None;
+                            panel.pin_last_remaining = None;
+                            panel.pin_error = Some(e.into());
+                            panel.pin_countdown_task = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
         cx.notify();
     }
 
     fn set_log_filter(&mut self, filter: LogFilter, cx: &mut Context<Self>) {
         self.log_filter = filter;
-        if self.log_follow {
-            self.log_scroll.scroll_to_bottom();
-        }
+        self.rebuild_visible_logs();
         cx.notify();
     }
 
     fn toggle_log_follow(&mut self, cx: &mut Context<Self>) {
         self.log_follow = !self.log_follow;
         if self.log_follow {
-            self.log_scroll.scroll_to_bottom();
+            self.log_list.set_follow_mode(gpui::FollowMode::Tail);
+            self.log_list.scroll_to_end();
+        } else {
+            self.log_list.pause_following_tail();
         }
         cx.notify();
     }
 
     fn clear_logs(&mut self, cx: &mut Context<Self>) {
         self.logs.clear();
+        self.visible_logs.clear();
+        self.log_list.reset(0);
         cx.notify();
     }
 
     /// Keep Follow in step with the user's manual scrolling: scrolling away
     /// from the bottom pauses tailing, returning to the bottom resumes it.
     fn sync_log_follow(&mut self, cx: &mut Context<Self>) {
-        let max = self.log_scroll.max_offset().y;
+        let max = self.log_list.max_offset_for_scrollbar().y;
         let at_bottom =
-            max <= px(0.0) || self.log_scroll.offset().y <= -max + px(1.0);
+            max <= px(0.0) || self.log_list.scroll_px_offset_for_scrollbar().y <= -max + px(1.0);
         if self.log_follow != at_bottom {
             self.log_follow = at_bottom;
+            if at_bottom {
+                self.log_list.set_follow_mode(gpui::FollowMode::Tail);
+                self.log_list.scroll_to_end();
+            } else {
+                self.log_list.pause_following_tail();
+            }
             cx.notify();
         }
     }
@@ -700,12 +778,21 @@ impl Panel {
             return;
         };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.copied = Some((target, Instant::now()));
+        self.copied = Some(target);
+        // Replacing the field cancels any previous countdown.
+        self.copied_timer_task =
+            Some(cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(COPY_FEEDBACK).await;
+                let _ = this.update(cx, |panel, cx| {
+                    panel.copied = None;
+                    cx.notify();
+                });
+            }));
         cx.notify();
     }
 
     fn is_copied(&self, target: CopyTarget) -> bool {
-        matches!(&self.copied, Some((current, _)) if *current == target)
+        self.copied == Some(target)
     }
 
     fn copied_label(&self, target: CopyTarget, p: &Palette) -> impl IntoElement {
@@ -731,12 +818,12 @@ impl Panel {
     }
 
     fn header(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ok, total) = self
+        let ok = self
             .rows()
             .iter()
             .filter(|r| r.state.running() && r.health.is_ok())
-            .count()
-            .pipe(|n| (n, 2));
+            .count();
+        let total = 2;
         let status_color = match self.status.kind {
             NoticeKind::Error => p.bad,
             NoticeKind::Warning => p.warn,
@@ -937,7 +1024,7 @@ impl Panel {
         } else {
             p.border
         };
-        let el = div()
+        div()
             .id(id)
             .px_3()
             .py_1()
@@ -946,13 +1033,12 @@ impl Panel {
             .border_color(border_color)
             .bg(if active { p.surface } else { p.bg })
             .text_xs()
-            .text_color(text_color);
-        let el = if disabled {
-            el
-        } else {
-            el.cursor_pointer().hover(|s| s.border_color(color))
-        };
-        el.on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            .text_color(text_color)
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.border_color(color))
+                    .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+            })
             .child(label)
     }
 
@@ -1227,7 +1313,12 @@ impl Panel {
         }
     }
 
-    fn connect_page(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn connect_page(
+        &self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let card = |title: &'static str, p: &Palette| {
             div()
                 .flex()
@@ -1261,6 +1352,8 @@ impl Panel {
             p.muted,
             p.accent,
             noop_scroll,
+            window,
+            cx,
         );
 
         let url_card = card("MCP server URL", p)
@@ -1400,25 +1493,65 @@ impl Panel {
             )
     }
 
-    fn log_pane(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn log_pane(
+        &self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let count = self.logs.len();
-        let visible: Vec<&LogEntry> = self
-            .logs
-            .iter()
-            .filter(|entry| self.log_filter.matches(entry.source))
-            .collect();
-        let visible_count = visible.len();
+        let visible_count = self.visible_logs.len();
+        let panel = cx.entity();
         let on_user_scroll: scrollbar::ScrollCallback = {
             let listener = cx.listener(|this, _: &(), _window, cx| this.sync_log_follow(cx));
             Rc::new(move |window, cx| listener(&(), window, cx))
         };
         let log_scrollbar = scrollbar::vertical(
             "log-scrollbar",
-            &self.log_scroll,
+            &self.log_list,
             p.muted,
             p.accent,
             on_user_scroll,
+            window,
+            cx,
         );
+        let super_color = p.accent;
+        let front_color = p.ok;
+        let muted = p.muted;
+        let log_list = gpui::list(self.log_list.clone(), move |ix, _window, cx| {
+            let this = panel.read(cx);
+            let Some(&log_ix) = this.visible_logs.get(ix) else {
+                return div().into_any_element();
+            };
+            let Some(entry) = this.logs.get(log_ix) else {
+                return div().into_any_element();
+            };
+            let tag_color = match entry.source {
+                LogSource::Super => super_color,
+                LogSource::Front => front_color,
+            };
+            div()
+                .flex()
+                .items_start()
+                .gap_1()
+                .w_full()
+                .text_xs()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(tag_color)
+                        .child(SharedString::from(entry.source.tag())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_color(muted)
+                        .child(entry.line.clone()),
+                )
+                .into_any_element()
+        });
 
         div()
             .flex()
@@ -1520,56 +1653,79 @@ impl Panel {
                     .border_color(p.border)
                     .overflow_hidden()
                     .child(
-                        // `.id()` promotes a Div to Stateful, which is what makes
-                        // `overflow_y_scroll` and `track_scroll` available: both
-                        // live on StatefulInteractiveElement, not on Div. The
-                        // min-height chain keeps the viewport bounded so Taffy
-                        // shrinks it instead of growing past the window.
-                        div()
-                            .id("log-scroller")
-                            .flex()
-                            .flex_col()
+                        // A virtualized list: only visible rows are rendered and
+                        // the list keeps its own scroll offset for the scrollbar.
+                        // `flex_1` + `min_h(0)` keeps the viewport bounded so
+                        // Taffy shrinks it instead of growing past the window.
+                        log_list
                             .flex_1()
                             .min_h(px(0.0))
                             .min_w(px(0.0))
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.log_scroll)
-                            .on_scroll(cx.listener(
-                                |this, _event: &gpui::ScrollEvent, _window, cx| {
-                                    this.sync_log_follow(cx);
-                                },
-                            ))
-                            .children(visible.into_iter().map(|entry| {
-                                let tag_color = match entry.source {
-                                    LogSource::Super => p.accent,
-                                    LogSource::Front => p.ok,
-                                };
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_1()
-                                    .w_full()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(tag_color)
-                                            .child(SharedString::from(entry.source.tag())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .whitespace_normal()
-                                            .text_color(p.muted)
-                                            .child(entry.line.clone()),
-                                    )
-                                    .into_any_element()
-                            })),
+                            .w_full(),
                     )
                     .child(log_scrollbar),
             )
+    }
+}
+
+/// Visible log indices (into `logs`) matching `filter`, in display order.
+fn visible_indices(logs: &[LogEntry], filter: LogFilter) -> Vec<usize> {
+    logs.iter()
+        .enumerate()
+        .filter_map(|(ix, entry)| filter.matches(entry.source).then_some(ix))
+        .collect()
+}
+
+/// What changed when entries were appended to the log buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LogUpdate {
+    /// Lines dropped from the front to stay within the line cap.
+    overflow: usize,
+    /// Visible rows dropped from the front because of `overflow`.
+    trimmed_visible: usize,
+    /// New matching rows appended at the end.
+    added_visible: usize,
+}
+
+/// Append `entries` to `logs`, trim the buffer to `max_lines`, and keep
+/// `visible` (indices into `logs` matching `filter`) in step.
+fn append_logs(
+    logs: &mut Vec<LogEntry>,
+    visible: &mut Vec<usize>,
+    filter: LogFilter,
+    entries: impl IntoIterator<Item = LogEntry>,
+    max_lines: usize,
+) -> LogUpdate {
+    let old_len = logs.len();
+    let appended: Vec<LogEntry> = entries.into_iter().collect();
+    logs.extend(appended.iter().cloned());
+    let overflow = logs.len().saturating_sub(max_lines);
+    if overflow > 0 {
+        logs.drain(0..overflow);
+    }
+
+    let trimmed_visible = visible.iter().take_while(|&&ix| ix < overflow).count();
+    let mut next: Vec<usize> = visible[trimmed_visible..]
+        .iter()
+        .map(|&ix| ix - overflow)
+        .collect();
+
+    let mut added_visible = 0;
+    for (j, entry) in appended.iter().enumerate() {
+        let temp_ix = old_len + j;
+        if temp_ix < overflow {
+            continue;
+        }
+        if filter.matches(entry.source) {
+            next.push(temp_ix - overflow);
+            added_visible += 1;
+        }
+    }
+    *visible = next;
+    LogUpdate {
+        overflow,
+        trimmed_visible,
+        added_visible,
     }
 }
 
@@ -1798,10 +1954,13 @@ impl Verb {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Tail-follow is owned by the list; mirror it so the Follow button and
+        // incoming-log handling agree with wheel/trackpad scrolling.
+        self.log_follow = self.log_list.is_following_tail();
         let p = self.mode.palette();
         let super_row = self.supergateway.clone();
         let front_row = self.oauth_front.clone();
-        let titlebar = crate::titlebar::render(w, &p, self.titlebar_drag.clone());
+        let titlebar = crate::titlebar::render(w, cx, &p);
         let resize_zones = crate::titlebar::resize_zones(w);
 
         let body = div()
@@ -1824,8 +1983,8 @@ impl Render for Panel {
                 .child(self.actions(&p, cx))
                 .child(self.ingress_line(&p, cx))
                 .child(self.pin_band(&p, cx))
-                .child(self.log_pane(&p, cx)),
-            Page::Connect => body.child(self.connect_page(&p, cx)),
+                .child(self.log_pane(&p, w, cx)),
+            Page::Connect => body.child(self.connect_page(&p, w, cx)),
         };
 
         div()
@@ -1840,14 +1999,6 @@ impl Render for Panel {
             .children(resize_zones)
     }
 }
-
-/// Small helper so the header can show "n of m" without a mutable counter.
-trait Pipe: Sized {
-    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
-    }
-}
-impl<T> Pipe for T {}
 
 #[cfg(test)]
 mod tests {
@@ -1906,6 +2057,97 @@ mod tests {
         assert!(!LogFilter::Super.matches(LogSource::Front));
         assert!(LogFilter::Front.matches(LogSource::Front));
         assert!(!LogFilter::Front.matches(LogSource::Super));
+    }
+
+    fn log_entry(source: LogSource, line: &str) -> LogEntry {
+        LogEntry {
+            source,
+            line: line.into(),
+        }
+    }
+
+    #[test]
+    fn visible_indices_respect_filter() {
+        let logs = vec![
+            log_entry(LogSource::Super, "s1"),
+            log_entry(LogSource::Front, "f1"),
+            log_entry(LogSource::Super, "s2"),
+        ];
+        assert_eq!(visible_indices(&logs, LogFilter::All), vec![0, 1, 2]);
+        assert_eq!(visible_indices(&logs, LogFilter::Super), vec![0, 2]);
+        assert_eq!(visible_indices(&logs, LogFilter::Front), vec![1]);
+    }
+
+    #[test]
+    fn append_logs_tracks_visible_indices_across_trim() {
+        let mut logs = Vec::new();
+        let mut visible = Vec::new();
+        let update = append_logs(
+            &mut logs,
+            &mut visible,
+            LogFilter::All,
+            [log_entry(LogSource::Super, "a"), log_entry(LogSource::Front, "b")],
+            3,
+        );
+        assert_eq!(logs.len(), 2);
+        assert_eq!(visible, vec![0, 1]);
+        assert_eq!(
+            update,
+            LogUpdate {
+                overflow: 0,
+                trimmed_visible: 0,
+                added_visible: 2,
+            }
+        );
+
+        let update = append_logs(
+            &mut logs,
+            &mut visible,
+            LogFilter::All,
+            [log_entry(LogSource::Super, "c"), log_entry(LogSource::Front, "d")],
+            3,
+        );
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs.last().unwrap().line.to_string(), "d");
+        // "a" was trimmed; remaining indices shift down by one.
+        assert_eq!(visible, vec![0, 1, 2]);
+        assert_eq!(
+            update,
+            LogUpdate {
+                overflow: 1,
+                trimmed_visible: 1,
+                added_visible: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn append_logs_filter_counts_only_matching_rows() {
+        let mut logs = vec![
+            log_entry(LogSource::Front, "f1"),
+            log_entry(LogSource::Super, "s1"),
+            log_entry(LogSource::Super, "s2"),
+        ];
+        let mut visible = visible_indices(&logs, LogFilter::Super);
+        assert_eq!(visible, vec![1, 2]);
+        let update = append_logs(
+            &mut logs,
+            &mut visible,
+            LogFilter::Super,
+            [log_entry(LogSource::Front, "f2"), log_entry(LogSource::Super, "s3")],
+            4,
+        );
+        assert_eq!(logs.len(), 4);
+        // Trimmed "f1", which was not visible, so no visible row disappeared.
+        assert_eq!(visible, vec![0, 1, 3]);
+        assert_eq!(
+            update,
+            LogUpdate {
+                overflow: 1,
+                trimmed_visible: 0,
+                added_visible: 1,
+            }
+        );
     }
 
     #[test]

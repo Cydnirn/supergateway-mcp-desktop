@@ -25,7 +25,7 @@ sudo dnf install -y \
   fontconfig-devel freetype-devel \
   libwayland-client vulkan-loader mesa-vulkan-drivers \
   libglvnd-egl libglvnd-gles fontconfig freetype \
-  systemd glib2 gsettings-desktop-schemas xdg-utils
+  systemd glib2 xdg-utils
 
 if [[ ! -x "$HOME/.cargo/bin/rustup" ]] && ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
@@ -35,12 +35,17 @@ fi
 RUSTUP="$HOME/.cargo/bin/rustup"
 [[ -x "$RUSTUP" ]] || RUSTUP="$(command -v rustup)"
 
-"$RUSTUP" toolchain install nightly-2026-12-14 \
+# Match rust-toolchain.toml; fall back to the current stable pin when run
+# outside the repository root.
+channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml 2>/dev/null || true)"
+channel="${channel:-1.100.1}"
+
+"$RUSTUP" toolchain install "$channel" \
   --profile minimal --component rustfmt --component clippy
 
 if [[ -n "${RUSTUP_TOOLCHAIN:-}" ]]; then
-  echo "Note: RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN overrides rust-toolchain.toml." >&2
-  echo "Build with: env -u RUSTUP_TOOLCHAIN cargo build --locked" >&2
+  echo "Note: RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN (e.g. mise 1.99.0) overrides rust-toolchain.toml." >&2
+  echo "Build with: env -u RUSTUP_TOOLCHAIN PATH=\"\$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu/bin:\$PATH\" \"\$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu/bin/cargo\" build --locked" >&2
 else
   echo "Dependencies installed. Build with: cargo build --locked"
 fi

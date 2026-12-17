@@ -36,7 +36,7 @@ four commands. The app puts those on one screen.
 
 | # | Decision | Why |
 | --- | --- | --- |
-| 1 | Nightly toolchain pinned by date | gpui 0.3.0 cannot compile on stable 1.99.0 |
+| 1 | Stable Rust 1.100.1 pinned by version | gpui 0.3.0 requires Rust 1.100+ (`trim_prefix_suffix`), while `mise` exports 1.99.0 |
 | 2 | D-Bus `PropertiesChanged` instead of polling | Instant state, and the signal carries the failure reason |
 | 3 | PIN behind click-to-reveal + 30 s auto-hide | A shell-granting secret in a window is a shoulder-surfing target |
 | 4 | No tray icon, no separate quit button | Titlebar X / Alt+F4 / Ctrl+C exit; a tray adds a dependency and a lifecycle |
@@ -51,6 +51,7 @@ four commands. The app puts those on one screen.
 
 ## Stack
 
-Rust 2024 edition, gpui 0.3.0 (`gpui` + `gpui_platform`), zbus 6 for systemd,
-ureq or a raw `std::net` probe for `/healthz`. No async runtime beyond what gpui
-hosts.
+Rust 2024 edition on stable `1.100.1` (pinned in `rust-toolchain.toml`), gpui
+0.3.0 (`gpui` + `gpui_platform` with windowing features on `gpui_platform`),
+zbus 6 for systemd, Tokio for D-Bus/journal/health I/O, and timeout-bounded
+HTTP/TCP `/healthz` probes.

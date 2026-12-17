@@ -1,11 +1,8 @@
-//! Appearance. Follows the desktop's light/dark preference, dark by default when
-//! the preference cannot be read.
-//!
-//! Reading is via `gsettings`, which is GNOME-shaped. On another desktop it fails
-//! and the dark palette is used — a stale window colour is not worth a D-Bus
-//! portal dependency here.
+//! Appearance. Follows the window's OS-reported light/dark appearance. The
+//! palette is chosen from `WindowAppearance`, never by shelling out to
+//! desktop-specific tools.
 
-use gpui::Rgba;
+use gpui::{Rgba, WindowAppearance, rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -14,20 +11,10 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn detect() -> Self {
-        let out = std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                let s = String::from_utf8_lossy(&o.stdout);
-                if s.contains("prefer-light") {
-                    Mode::Light
-                } else {
-                    Mode::Dark
-                }
-            }
-            _ => Mode::Dark,
+    pub fn from_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Mode::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
         }
     }
 
@@ -75,18 +62,23 @@ pub struct Palette {
     pub log_bg: Rgba,
 }
 
-fn rgb(hex: u32) -> Rgba {
-    Rgba {
-        r: ((hex >> 16) & 0xff) as f32 / 255.0,
-        g: ((hex >> 8) & 0xff) as f32 / 255.0,
-        b: (hex & 0xff) as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_maps_to_mode() {
+        assert_eq!(Mode::from_appearance(WindowAppearance::Dark), Mode::Dark);
+        assert_eq!(
+            Mode::from_appearance(WindowAppearance::VibrantDark),
+            Mode::Dark
+        );
+        assert_eq!(Mode::from_appearance(WindowAppearance::Light), Mode::Light);
+        assert_eq!(
+            Mode::from_appearance(WindowAppearance::VibrantLight),
+            Mode::Light
+        );
+    }
 
     #[test]
     fn hex_converts_to_unit_range() {
@@ -101,10 +93,5 @@ mod tests {
     #[test]
     fn palettes_differ_between_modes() {
         assert_ne!(Mode::Dark.palette().bg, Mode::Light.palette().bg);
-    }
-
-    #[test]
-    fn detect_never_panics_and_returns_a_mode() {
-        let _ = Mode::detect();
     }
 }

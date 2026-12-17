@@ -2,8 +2,8 @@
 # Runs in each new worktree when Orca creates a workspace.
 scripts:
   setup: |
-    # rust-toolchain.toml pins nightly-2026-12-14, but mise's cargo shim on
-    # PATH ignores it and selects stable 1.99.0, which cannot build gpui 0.3.0
+    # rust-toolchain.toml pins stable 1.100.1, but mise's cargo shim on PATH
+    # ignores it and selects stable 1.99.0, which cannot build gpui 0.3.0
     # (see docs/agents/BUILD-NOTES.md). Clear the override and put rustup's
     # proxies first so cargo honours the pinned toolchain.
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
